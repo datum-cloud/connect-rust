@@ -319,10 +319,14 @@ tasks:
           corpus="{{.ROOT_DIR}}/fuzz/corpus/{{.ITEM}}"
           seeds="{{.ROOT_DIR}}/fuzz/seeds/{{.ITEM}}"
           mkdir -p "$corpus"
+          # cargo-fuzz defaults to the target it was built for, which for a
+          # prebuilt musl binary is a target the sanitizers don't support.
+          # Build for the toolchain's host instead.
+          host=$(rustc +{{.RUST_NIGHTLY_VERSION}} -vV | sed -n 's/^host: //p')
           if [ -d "$seeds" ]; then
-            cargo +{{.RUST_NIGHTLY_VERSION}} fuzz run {{.ITEM}} "$corpus" "$seeds" -- -max_total_time={{.FUZZ_SECONDS}}
+            cargo +{{.RUST_NIGHTLY_VERSION}} fuzz run --target "$host" {{.ITEM}} "$corpus" "$seeds" -- -max_total_time={{.FUZZ_SECONDS}}
           else
-            cargo +{{.RUST_NIGHTLY_VERSION}} fuzz run {{.ITEM}} "$corpus" -- -max_total_time={{.FUZZ_SECONDS}}
+            cargo +{{.RUST_NIGHTLY_VERSION}} fuzz run --target "$host" {{.ITEM}} "$corpus" -- -max_total_time={{.FUZZ_SECONDS}}
           fi
 
   ##
