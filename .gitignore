@@ -1,0 +1,69 @@
+# Secrets and local configuration. Never commit credentials.
+.env
+.env.*
+!.env.example
+grant*.json
+*.grant.json
+*.crt
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+credentials/
+secrets/
+
+# Rust build output. Cargo.lock stays committed: the workspace ships a
+# C library and a test provider binary.
+target/
+*.rs.bk
+*.pdb
+
+# Coverage and mutation testing
+*.profraw
+*.profdata
+lcov.info
+cobertura.xml
+tarpaulin-report.*
+mutants.out/
+mutants.out.old/
+
+# Fuzzing state. The seed inputs in fuzz/seeds/<target>/ are committed;
+# the corpus the fuzzer grows from them is local.
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+
+# C library smoke tests
+/datum-connect-ffi/tests/node_modules
+__pycache__/
+*.pyc
+
+# Tooling caches
+/.task/
+/.cache/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.code-workspace
+*.swp
+*.swo
+*~
+\#*\#
+.\#*
+
+# Operating systems
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Agent and scratch files
+.claude/settings.local.json
+.claude/worktrees/
+/tmp/
+*.log

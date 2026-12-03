@@ -1,0 +1,10 @@
+{
+  "name": "datum-connect-ffi-smoke",
+  "private": true,
+  "description": "Smoke test of libdatum_connect from Node.js",
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "koffi": "3.4.0"
+  }
+}

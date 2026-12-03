@@ -1,0 +1,355 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! One CONNECT-IP session, on either transport: the capsules it reads, the
+//! network it was assigned, and the packets it carries.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ipnet::Ipv6Net;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tracing::debug;
+
+use super::assign;
+use super::capsule::{self, AddressRange, Decoder};
+use super::config::Timers;
+use crate::credential::BoxFuture;
+use crate::error::{Error, ErrorKind};
+use crate::network::{Network, Transport};
+
+/// What the provider has assigned so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Assignment {
+    pub(crate) prefix: Option<Ipv6Net>,
+    pub(crate) ranges: Option<Vec<AddressRange>>,
+}
+
+impl Assignment {
+    pub(crate) fn network(&self) -> Option<Network> {
+        self.prefix
+            .map(|p| assign::build(p, self.ranges.as_deref().unwrap_or(&[])))
+    }
+}
+
+/// A transport's packet path.
+pub(crate) trait SessionIo: Send + Sync {
+    /// The largest IP packet the path carries.
+    fn max_packet(&self) -> usize;
+    /// Sends one IP packet that passed the packet rules.
+    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), Error>>;
+    /// Receives the next IP packet on context ID 0.
+    fn recv(&self) -> BoxFuture<'_, Result<Bytes, Error>>;
+}
+
+/// Aborts a background task when dropped.
+pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Records why a session ended; the first reason wins.
+#[derive(Clone)]
+pub(crate) struct EndSignal(Arc<watch::Sender<Option<Error>>>);
+
+impl EndSignal {
+    pub(crate) fn new() -> (Self, watch::Receiver<Option<Error>>) {
+        let (tx, rx) = watch::channel(None);
+        (Self(Arc::new(tx)), rx)
+    }
+
+    pub(crate) fn end(&self, err: Error) {
+        self.0.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(err);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// An open session.
+pub(crate) struct Session {
+    pub(crate) transport: Transport,
+    pub(crate) assignment: watch::Receiver<Assignment>,
+    io: Box<dyn SessionIo>,
+    ended: watch::Receiver<Option<Error>>,
+    _tasks: Vec<AbortOnDrop>,
+}
+
+impl Session {
+    pub(crate) fn new(
+        transport: Transport,
+        assignment: watch::Receiver<Assignment>,
+        io: Box<dyn SessionIo>,
+        ended: watch::Receiver<Option<Error>>,
+        tasks: Vec<AbortOnDrop>,
+    ) -> Self {
+        Self {
+            transport,
+            assignment,
+            io,
+            ended,
+            _tasks: tasks,
+        }
+    }
+
+    /// The current network. Always set once a session is open.
+    pub(crate) fn network(&self) -> Option<Network> {
+        self.assignment.borrow().network()
+    }
+
+    pub(crate) fn max_packet(&self) -> usize {
+        self.io.max_packet()
+    }
+
+    pub(crate) async fn send(&self, packet: Bytes) -> Result<(), Error> {
+        if let Some(e) = self.ended.borrow().clone() {
+            return Err(e);
+        }
+        self.io.send(packet).await
+    }
+
+    /// Receives the next packet, or why the session ended.
+    pub(crate) async fn recv(&self) -> Result<Bytes, Error> {
+        tokio::select! {
+            e = self.ended() => Err(e),
+            // A recorded reason says more than the transport's own error.
+            r = self.io.recv() => r.map_err(|e| self.ended.borrow().clone().unwrap_or(e)),
+        }
+    }
+
+    /// Resolves when the session ends, with why.
+    pub(crate) async fn ended(&self) -> Error {
+        let mut rx = self.ended.clone();
+        match rx.wait_for(|e| e.is_some()).await {
+            Ok(e) => e
+                .clone()
+                .unwrap_or_else(|| Error::transient("masque: session ended")),
+            Err(_) => Error::transient("masque: session ended"),
+        }
+    }
+}
+
+/// The bytes of a request stream's body, chunk by chunk.
+pub(crate) trait ChunkSource: Send {
+    /// The next chunk, or `None` when the stream ends.
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, Error>>;
+}
+
+/// Reads the capsule stream until it ends or breaks the rules, publishing
+/// every assignment and route change, and handing DATAGRAM capsules on
+/// context ID 0 to `datagrams` (HTTP/2 only). It returns why the stream
+/// ended.
+pub(crate) async fn read_capsules(
+    mut source: impl ChunkSource,
+    assignment: watch::Sender<Assignment>,
+    datagrams: Option<mpsc::Sender<Bytes>>,
+) -> Error {
+    let mut dec = Decoder::default();
+    loop {
+        let chunk = match source.next_chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return Error::transient("masque: provider ended the session");
+            }
+            Err(e) => return e,
+        };
+        dec.push(&chunk);
+        loop {
+            let (typ, value) = match dec.next() {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(m) => return Error::transient(format!("masque: {m}")),
+            };
+            match typ {
+                capsule::DATAGRAM => {
+                    let Some(tx) = &datagrams else { continue };
+                    match capsule::split_context(value) {
+                        Ok((0, packet)) => {
+                            // A full queue drops the packet rather than
+                            // stall the capsule stream.
+                            if tx.try_send(packet).is_err() {
+                                debug!("receive queue full; dropping a packet");
+                            }
+                        }
+                        Ok(_) => {} // another context, such as an MTU probe
+                        Err(m) => return Error::transient(format!("masque: {m}")),
+                    }
+                }
+                capsule::ADDRESS_ASSIGN => {
+                    let assigned = match capsule::parse_address_assign(value) {
+                        Ok(a) => a,
+                        Err(m) => return Error::transient(format!("masque: {m}")),
+                    };
+                    let prefix = assign::first_v6_prefix(&assigned);
+                    let had = assignment.borrow().prefix.is_some();
+                    if had && prefix.is_none() {
+                        return Error::transient("masque: provider withdrew the IPv6 assignment");
+                    }
+                    if prefix.is_some() {
+                        assignment.send_if_modified(|a| {
+                            let changed = a.prefix != prefix;
+                            a.prefix = prefix;
+                            changed
+                        });
+                    }
+                }
+                capsule::ROUTE_ADVERTISEMENT => {
+                    let ranges = match capsule::parse_route_advertisement(value) {
+                        Ok(r) => r,
+                        Err(m) => return Error::transient(format!("masque: {m}")),
+                    };
+                    assignment.send_if_modified(|a| {
+                        let changed = a.ranges.as_ref() != Some(&ranges);
+                        a.ranges = Some(ranges);
+                        changed
+                    });
+                }
+                _ => {} // unknown capsule types are skipped
+            }
+        }
+    }
+}
+
+/// Waits for the provider's IPv6 assignment, then briefly for its routes.
+pub(crate) async fn await_network(
+    assignment: &mut watch::Receiver<Assignment>,
+    ended: &mut watch::Receiver<Option<Error>>,
+    timers: &Timers,
+) -> Result<(), Error> {
+    let assigned = async {
+        tokio::select! {
+            r = assignment.wait_for(|a| a.prefix.is_some()) => r.map(|_| ()).map_err(|_| Error::transient("masque: session ended")),
+            e = ended.wait_for(|e| e.is_some()) => Err(match e {
+                Ok(e) => e.clone().unwrap_or_else(|| Error::transient("masque: session ended")),
+                Err(_) => Error::transient("masque: session ended"),
+            }),
+        }
+    };
+    match tokio::time::timeout(timers.assignment_wait, assigned).await {
+        Err(_) => {
+            return Err(Error::new(
+                ErrorKind::NoAssignment,
+                format!(
+                    "masque: provider assigned no IPv6 address within {:?}",
+                    timers.assignment_wait
+                ),
+            ));
+        }
+        Ok(r) => r?,
+    }
+    // A network without routes is valid, so the grace only bounds the wait.
+    let _ = tokio::time::timeout(
+        timers.route_grace,
+        assignment.wait_for(|a| a.ranges.is_some()),
+    )
+    .await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::masque::capsule::tests::{assign_v6, capsule, range_v6};
+    use std::collections::VecDeque;
+
+    struct Chunks(VecDeque<Bytes>, bool);
+
+    impl ChunkSource for Chunks {
+        fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, Error>> {
+            let c = self.0.pop_front();
+            let end = self.1;
+            Box::pin(async move {
+                match c {
+                    Some(c) => Ok(Some(c)),
+                    None if end => Ok(None),
+                    None => Err(Error::transient("stop")),
+                }
+            })
+        }
+    }
+
+    async fn run(chunks: Vec<Vec<u8>>, end: bool) -> (Error, Assignment, Vec<Bytes>) {
+        let q: VecDeque<_> = chunks.into_iter().map(Bytes::from).collect();
+        let (tx, rx) = watch::channel(Assignment::default());
+        let (dtx, mut drx) = mpsc::channel(8);
+        let err = read_capsules(Chunks(q, end), tx, Some(dtx)).await;
+        let mut got = Vec::new();
+        while let Ok(p) = drx.try_recv() {
+            got.push(p);
+        }
+        let a = rx.borrow().clone();
+        (err, a, got)
+    }
+
+    #[tokio::test]
+    async fn builds_assignment_and_forwards_datagrams() {
+        let mut dg = vec![0u8]; // context 0
+        dg.extend_from_slice(b"ip");
+        let mut probe = vec![2u8];
+        probe.extend_from_slice(b"mtu");
+        let (err, a, got) = run(
+            vec![
+                capsule(1, &assign_v6("2001:db8:1::".parse().unwrap(), 96)),
+                capsule(
+                    3,
+                    &range_v6(
+                        "2001:db8:ff::".parse().unwrap(),
+                        "2001:db8:ff::ff".parse().unwrap(),
+                        0,
+                    ),
+                ),
+                capsule(0, &dg),
+                capsule(0, &probe),
+                capsule(0x41, b"ignored"),
+            ],
+            true,
+        )
+        .await;
+        assert!(err.to_string().contains("ended the session"));
+        let nw = a.network().unwrap();
+        assert_eq!(
+            nw.address,
+            "2001:db8:1::1".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+        assert_eq!(nw.routes, vec!["2001:db8:ff::/120".parse().unwrap()]);
+        assert_eq!(got, vec![Bytes::from_static(b"ip")]);
+    }
+
+    // MASQUE-18 at unit level.
+    #[tokio::test]
+    async fn malformed_capsule_ends() {
+        let (err, _, _) = run(vec![capsule(1, &[0, 6, 1])], false).await;
+        assert!(err.to_string().contains("malformed"));
+    }
+
+    #[tokio::test]
+    async fn withdrawn_v6_assignment_ends() {
+        let mut v4 = vec![0u8, 4, 192, 0, 2, 1];
+        v4.push(32);
+        let (err, _, _) = run(
+            vec![
+                capsule(1, &assign_v6("2001:db8::".parse().unwrap(), 96)),
+                capsule(1, &v4),
+            ],
+            false,
+        )
+        .await;
+        assert!(err.to_string().contains("withdrew"));
+    }
+
+    #[tokio::test]
+    async fn v4_only_first_assignment_keeps_waiting() {
+        let (err, a, _) = run(vec![capsule(1, &[0, 4, 192, 0, 2, 1, 32])], false).await;
+        assert_eq!(err.to_string(), "stop");
+        assert_eq!(a.prefix, None);
+    }
+}

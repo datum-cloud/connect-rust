@@ -1,0 +1,40 @@
+[package]
+name = "datum-connect-ffi"
+description = "The Datum Connect SDK as a C library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords = ["masque", "connect-ip", "ffi", "ipv6", "tunnel"]
+categories.workspace = true
+publish = false
+
+[lib]
+# libdatum_connect.so, .dylib, .dll and .a. No rlib: its file would collide
+# with the datum-connect crate's.
+name = "datum_connect"
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+default = ["tun", "netconfig"]
+tun = ["sdk/tun"]
+# datum_connect_network_apply. Linux only; elsewhere it reports
+# DATUM_CONNECT_ERR_UNSUPPORTED.
+netconfig = ["sdk/netconfig"]
+
+[dependencies]
+bytes.workspace = true
+sdk = { package = "datum-connect", path = "../datum-connect", default-features = false }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[dev-dependencies]
+# test-hooks gives the unit tests Event::new, to make events by hand.
+sdk = { package = "datum-connect", path = "../datum-connect", default-features = false, features = ["test-hooks"] }
+
+[lints]
+workspace = true

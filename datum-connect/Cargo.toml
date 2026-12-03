@@ -1,0 +1,70 @@
+[package]
+name = "datum-connect"
+description = "Connect an application or device to a Datum Galactic VPC over MASQUE CONNECT-IP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# crates.io rejects git dependencies, and h3 is one until it releases
+# CONNECT-IP support.
+publish = false
+
+[features]
+default = ["tun"]
+# TUN and file-descriptor devices.
+tun = ["dep:tun-rs"]
+# netconfig::apply, which applies a network to an interface. Linux only;
+# elsewhere it reports Unsupported.
+netconfig = ["dep:rtnetlink", "dep:futures-util"]
+# Hidden setters that shorten the client's internal waits, for the
+# conformance suite. Never enable it in an application.
+test-hooks = []
+# Hidden entry points for the fuzz targets in fuzz/.
+fuzzing = []
+
+[dependencies]
+bytes.workspace = true
+h2.workspace = true
+# The opt-in feature exposes the peer's SETTINGS, which the client must
+# check before Extended CONNECT; the workspace's exact pin keeps that
+# unstable surface from moving under us.
+h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn.workspace = true
+http.workspace = true
+ipnet.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls.workspace = true
+rustls-pki-types = "1"
+rustls-platform-verifier = "0.6"
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2"
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "fs", "net", "io-util"] }
+tokio-rustls.workspace = true
+tokio-util = "0.7"
+tracing.workspace = true
+tun-rs = { version = "2", features = ["async_tokio"], optional = true }
+zeroize = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# clap and tracing-subscriber are for the examples.
+clap = { version = "4", features = ["derive", "env"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util", "signal", "process"] }
+tracing-subscriber = "0.3"
+
+[[example]]
+name = "tunnel"
+required-features = ["tun", "netconfig"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-util = { version = "0.3", default-features = false, optional = true }
+rtnetlink = { version = "0.24", optional = true }

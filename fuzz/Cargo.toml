@@ -1,0 +1,58 @@
+# Kept out of the repository's workspace: cargo-fuzz builds it with a
+# nightly toolchain and sanitizer flags of its own, and it keeps its own
+# Cargo.lock and target directory. As its own workspace root it cannot
+# inherit `[workspace.package]` from ../Cargo.toml, so edition, license and
+# the rest are repeated here: keep them in step with that file.
+[package]
+name = "datum-connect-fuzz"
+description = "Fuzz targets for the Datum Connect SDK's parsers and packet filter"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/datum-cloud/connect-rust"
+authors = ["Datum Cloud, Inc."]
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+datum-connect = { path = "../datum-connect", default-features = false, features = ["fuzzing"] }
+
+[[bin]]
+name = "capsules"
+path = "fuzz_targets/capsules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "network"
+path = "fuzz_targets/network.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet_filter"
+path = "fuzz_targets/packet_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "refusal"
+path = "fuzz_targets/refusal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grant"
+path = "fuzz_targets/grant.rs"
+test = false
+doc = false
+bench = false

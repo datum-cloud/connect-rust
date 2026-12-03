@@ -1,0 +1,42 @@
+# cargo deny check: licenses, advisories, bans and sources.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # TLS uses ring: it cross-compiles to iOS and Android without CMake or
+    # a C toolchain for the target.
+    { crate = "aws-lc-rs", reason = "the SDK's TLS provider is ring" },
+    { crate = "aws-lc-sys", reason = "the SDK's TLS provider is ring" },
+    { crate = "openssl-sys", reason = "the SDK's TLS provider is ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# h3 is pinned to a commit until a release carries CONNECT-IP: see the
+# note on the pin in Cargo.toml. Remove this entry with the pin.
+allow-git = ["https://github.com/hyperium/h3"]

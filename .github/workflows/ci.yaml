@@ -1,0 +1,227 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Longer fuzzing runs, weekly. Only the fuzz jobs run on the schedule.
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # renovate: datasource=github-releases depName=go-task/task
+  TASK_VERSION: '3.53.1'
+  CARGO_TERM_COLOR: always
+
+# Versions live in one place each, and the jobs read them from there:
+# the stable toolchain in rust-toolchain.toml, the minimum Rust version in
+# Cargo.toml, and the nightly toolchain and the cargo tools in Taskfile.yaml.
+
+jobs:
+  ci:
+    name: Lint, test, smoke-test the C library, supply chain
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the pinned tool versions
+        id: tools
+        run: echo "list=$(task tools:list SET=ci)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # The same checks as a local `task ci`: rustfmt, clippy with every
+      # feature and with none, the header and NOTICE drift checks, unit and
+      # conformance tests, the C, Python and Node.js smoke tests, the fuzz
+      # targets' build, cargo deny and cargo audit.
+      - name: Run checks
+        run: task ci
+
+      # TUN devices and netconfig against real interfaces, in a user and
+      # network namespace. Ubuntu restricts unprivileged user namespaces
+      # through AppArmor; the runner is disposable, so lift that here.
+      - name: Run privileged tests
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          task test:privileged
+
+      - name: Cross-check (musl)
+        run: task build:cross
+
+  native:
+    name: Test on ${{ matrix.name }}
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            smoke: true
+          - name: macOS
+            os: macos-latest
+            smoke: true
+          - name: Windows
+            os: windows-latest
+            smoke: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.smoke
+        with:
+          node-version: 22
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Unit and conformance tests
+        run: task test
+      - name: C library smoke tests
+        if: matrix.smoke
+        run: task test:smoke
+        env:
+          CC: cc
+
+  mobile:
+    name: Build for ${{ matrix.name }}
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iOS
+            os: macos-latest
+            task: build:ios
+          - name: Android
+            os: ubuntu-latest
+            task: build:android
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        if: matrix.name == 'Android'
+        id: ndk
+        with:
+          ndk-version: r27c
+      - name: Read the pinned tool versions
+        if: matrix.name == 'Android'
+        id: tools
+        run: echo "list=$(task tools:list SET=mobile)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        if: matrix.name == 'Android'
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      # The task adds the Rust targets it builds for.
+      - name: Build the C library
+        run: task ${{ matrix.task }}
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+
+  msrv:
+    name: Minimum Rust version
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      # Reads rust-version from Cargo.toml and installs that toolchain.
+      - run: task msrv
+
+  fuzz-targets:
+    name: List the fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: List
+        id: list
+        run: |
+          targets=$(task fuzz:list | jq -R . | jq -sc .)
+          test "$targets" != '[]'
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  # One job per target, so each gets its whole time budget: 30 seconds on a
+  # pull request or push, 10 minutes on the weekly schedule.
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: fuzz-targets
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.targets) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the pinned tool versions
+        id: tools
+        run: echo "list=$(task tools:list SET=fuzz)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      # The task installs the nightly toolchain Taskfile.yaml pins.
+      - name: Fuzz
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || '30' }}
+        run: task fuzz FUZZ_TARGET="$FUZZ_TARGET" FUZZ_SECONDS="$FUZZ_SECONDS"
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30

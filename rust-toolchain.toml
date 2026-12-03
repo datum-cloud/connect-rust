@@ -1,0 +1,9 @@
+# The toolchain this repository builds, lints and tests with, so rustfmt and
+# clippy give the same answer locally and in CI. Renovate moves it. It
+# applies inside this checkout only: an application that depends on the
+# SDK builds with its own toolchain, and needs at least the `rust-version`
+# in Cargo.toml, which `task msrv` checks.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,68 @@
+# Copyright 2026 Datum Cloud, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The contract's conformance scenarios, v0.1. Each ID needs at least one
+# test that runs, named <id>_..., for example core_01_... A scenario that
+# can't run yet is listed in BLOCKED in tests/coverage.rs, with an ignored
+# test that says why. Lines starting with # are comments.
+CORE-01
+CORE-02
+CORE-03
+CORE-04
+CORE-05
+CORE-06
+CORE-07
+CORE-08
+CORE-09
+CORE-10
+CORE-11
+CORE-12
+CORE-13
+CORE-14
+CORE-15
+CORE-16
+CORE-17
+CORE-18
+CORE-19
+CORE-20
+CORE-21
+CORE-22
+CORE-23
+CORE-24
+CORE-25
+CORE-26
+CRED-01
+CRED-02
+CRED-03
+CRED-04
+CRED-05
+CRED-06
+MASQUE-01
+MASQUE-02
+MASQUE-03
+MASQUE-04
+MASQUE-05
+MASQUE-06
+MASQUE-07
+MASQUE-08
+MASQUE-09
+MASQUE-10
+MASQUE-11
+MASQUE-12
+MASQUE-13
+MASQUE-14
+MASQUE-15
+MASQUE-16
+MASQUE-17
+MASQUE-18
+MASQUE-19
+MASQUE-20
+MASQUE-21
+MASQUE-22
+MASQUE-23
+MASQUE-24
+MASQUE-25
+DEV-01
+DEV-02
+DEV-03

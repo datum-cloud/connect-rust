@@ -1,0 +1,997 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! One tunnel attempt: choosing a transport, forwarding packets, following
+//! network updates, and moving from HTTP/2 back to HTTP/3.
+
+use std::io;
+use std::net::Ipv6Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ipnet::Ipv6Net;
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
+
+use super::config::{DEFAULT_H3_RETRY, MAX_H3_RETRY, Resolved, TransportMode};
+use super::packet::{self, Verdict};
+use super::session::Session;
+use super::{Config, DialError, h2, h3};
+use crate::client::{self, Reporter};
+use crate::credential::{BearerToken, BoxFuture};
+use crate::device::{self, DeviceLink};
+use crate::error::{Error, ErrorKind};
+use crate::network::{Path, Transport};
+
+/// How long a Packet Too Big waits for the device to take it before it is
+/// dropped.
+const REPLY_WAIT: Duration = Duration::from_secs(1);
+
+/// How many packets the receive side moves to the device before it lets the
+/// rest of the attempt run.
+const RECEIVE_BURST: u32 = 64;
+
+const IPV6_HEADER: usize = 40;
+
+/// An attempt to open the HTTP/3 session a tunnel on HTTP/2 moves to.
+type Upgrade<'a> = BoxFuture<'a, Result<Session, DialError>>;
+
+/// When to try HTTP/3 again. It lives as long as the client, because
+/// skipping HTTP/3 after a failure lasts across reconnects.
+struct Selector {
+    base: Duration,
+    wait: Duration,
+    skip_until: Option<Instant>,
+}
+
+impl Selector {
+    /// An HTTP/3 session is up: start the waits over.
+    fn h3_up(&mut self) {
+        self.wait = self.base;
+        self.skip_until = None;
+    }
+
+    /// HTTP/3 failed on connect: skip it for the current wait.
+    fn h3_missed(&mut self) {
+        self.skip_until = Some(Instant::now() + self.wait);
+    }
+
+    /// How long HTTP/3 is still skipped.
+    fn skipped_for(&self) -> Option<Duration> {
+        self.skip_until
+            .map(|t| t.saturating_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// A move back failed: double the wait and return it.
+    fn h3_failed(&mut self) -> Duration {
+        self.wait = (self.wait.max(self.base) * 2).min(MAX_H3_RETRY);
+        self.skip_until = Some(Instant::now() + self.wait);
+        self.wait
+    }
+}
+
+/// The MASQUE tunnel the client runs, one attempt at a time.
+pub(crate) struct Tunnel {
+    cfg: Arc<Resolved>,
+    selector: Mutex<Selector>,
+}
+
+impl Tunnel {
+    pub(crate) fn new(config: Config) -> Result<Self, Error> {
+        let cfg = config.resolve()?;
+        let base = cfg.h3_retry.unwrap_or(DEFAULT_H3_RETRY);
+        Ok(Self {
+            cfg: Arc::new(cfg),
+            selector: Mutex::new(Selector {
+                base,
+                wait: base,
+                skip_until: None,
+            }),
+        })
+    }
+
+    fn selector(&self) -> std::sync::MutexGuard<'_, Selector> {
+        self.selector.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn dial(&self, t: Transport, token: &BearerToken) -> Result<Session, DialError> {
+        match t {
+            Transport::H3 => h3::dial(&self.cfg, token).await,
+            Transport::H2 => h2::dial(&self.cfg, token).await,
+        }
+    }
+
+    /// Opens a session on the first transport that admits it. The flag is
+    /// true when HTTP/3 was tried, or skipped, and HTTP/2 used instead.
+    async fn connect(&self, token: &BearerToken) -> Result<(Session, bool), Error> {
+        let mut order: &[Transport] = match self.cfg.transport {
+            TransportMode::H3 => &[Transport::H3],
+            TransportMode::H2 => &[Transport::H2],
+            TransportMode::Auto => &[Transport::H3, Transport::H2],
+        };
+        let mut skipped = false;
+        if self.cfg.transport == TransportMode::Auto
+            && let Some(d) = self.selector().skipped_for()
+        {
+            info!(retry_in = ?d, "skipping HTTP/3 after it failed");
+            order = &[Transport::H2];
+            skipped = true;
+        }
+        let mut last = Error::transient("masque: no transport");
+        for (i, t) in order.iter().enumerate() {
+            match self.dial(*t, token).await {
+                Ok(s) => return Ok((s, i > 0 || skipped)),
+                Err(d) => {
+                    if !d.try_other_transport {
+                        return Err(d.error);
+                    }
+                    if *t == Transport::H3 && self.cfg.transport == TransportMode::Auto {
+                        self.selector().h3_missed();
+                    }
+                    info!(transport = %t, error = %d.error, "transport failed");
+                    last = d.error;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn attempt(
+        &self,
+        token: &BearerToken,
+        link: Arc<DeviceLink>,
+        reporter: Arc<Reporter>,
+    ) -> Error {
+        let (first, fallback) = match self.connect(token).await {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        if first.transport == Transport::H3 {
+            self.selector().h3_up();
+        }
+        let move_back =
+            fallback && self.cfg.transport == TransportMode::Auto && self.cfg.h3_retry.is_some();
+        let dial_h3 = || -> Upgrade<'_> { Box::pin(h3::dial(&self.cfg, token)) };
+        self.forward(first, fallback, move_back, &dial_h3, link, reporter)
+            .await
+    }
+
+    /// Forwards packets both ways until the tunnel ends, and returns why.
+    ///
+    /// Everything that touches the device runs inside this future, never in
+    /// a task of its own, so dropping the future ends all device I/O at
+    /// once. No arm of the loop waits on I/O in its handler: a send or a
+    /// device write in progress is a future the loop polls along with the
+    /// session's end, network updates and the move back to HTTP/3.
+    async fn forward<'a>(
+        &'a self,
+        first: Session,
+        fallback: bool,
+        move_back: bool,
+        dial_h3: &(dyn Fn() -> Upgrade<'a> + Send + Sync),
+        link: Arc<DeviceLink>,
+        reporter: Arc<Reporter>,
+    ) -> Error {
+        let mut cur = Live::start(first, fallback, &link, &reporter);
+        let Some(mut network) = cur.session.network() else {
+            return Error::transient("masque: session has no network");
+        };
+        reporter.up(network.clone(), cur.path);
+        let mut assignment = cur.session.assignment.clone();
+
+        let mut retry = move_back.then(|| {
+            let selector = self.selector();
+            let wait = selector.skipped_for().unwrap_or(selector.wait);
+            Box::pin(tokio::time::sleep(wait))
+        });
+        let mut upgrade: Option<Upgrade<'a>> = None;
+        let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        // Why the HTTP/2 session ended, while a move to HTTP/3 may still
+        // take over.
+        let mut pending: Option<Error> = None;
+        // What is being done with the packet last read from the device.
+        let mut outgoing = Outbound {
+            link: link.clone(),
+            busy: None,
+        };
+
+        loop {
+            tokio::select! {
+                // The device is read only when the last packet is dealt
+                // with and a session is there to take the next one. While
+                // the session has ended and a move is pending, a packet
+                // stays in the device, or held, until the move ends.
+                pkt = link.next(), if outgoing.busy.is_none() && pending.is_none() => {
+                    let pkt = match pkt {
+                        Ok(p) => p,
+                        Err(e) => return device_error(e),
+                    };
+                    match packet::outbound(&pkt, &network, cur.session.max_packet()) {
+                        Verdict::Send(out) => {
+                            let session = cur.session.clone();
+                            let len = out.len();
+                            outgoing.busy = Some(Busy {
+                                resend: Some(pkt),
+                                done: Box::pin(async move {
+                                    match session.send(out).await {
+                                        Ok(()) => Done::Sent(len),
+                                        Err(e) => Done::Unsent(e),
+                                    }
+                                }),
+                            });
+                        }
+                        Verdict::Drop(why) => {
+                            debug!(why, "dropping a packet from the device");
+                            reporter.dropped();
+                        }
+                        Verdict::TooBig(ptb) => {
+                            reporter.dropped();
+                            let link = link.clone();
+                            outgoing.busy = Some(Busy {
+                                resend: None,
+                                done: Box::pin(async move {
+                                    let wrote = tokio::time::timeout(REPLY_WAIT, link.write(&ptb));
+                                    Done::Replied(wrote.await.ok())
+                                }),
+                            });
+                        }
+                    }
+                }
+
+                done = async { outgoing.busy.as_mut().expect("guarded").done.as_mut().await }, if outgoing.busy.is_some() => {
+                    let resend = outgoing.busy.take().and_then(|b| b.resend);
+                    match done {
+                        Done::Sent(n) => reporter.sent(n),
+                        Done::Unsent(e) => {
+                            if let Some(pkt) = resend {
+                                link.hold(pkt);
+                            }
+                            if let Some(err) = self.session_ended(e, upgrade.is_some(), &mut pending, &mut grace) {
+                                return err;
+                            }
+                        }
+                        Done::Replied(Some(Ok(()))) => {}
+                        Done::Replied(Some(Err(e))) if device::is_gone(&e) => return device_error(e),
+                        Done::Replied(Some(Err(e))) => {
+                            debug!(error = %e, "device refused a Packet Too Big");
+                        }
+                        Done::Replied(None) => {
+                            debug!("device did not take a Packet Too Big in time");
+                        }
+                    }
+                }
+
+                end = async { cur.receive.as_mut().expect("guarded").await }, if cur.receive.is_some() => {
+                    cur.receive = None;
+                    if end.device {
+                        return end.error;
+                    }
+                    if let Some(err) = self.session_ended(end.error, upgrade.is_some(), &mut pending, &mut grace) {
+                        return err;
+                    }
+                }
+
+                r = assignment.changed() => {
+                    if r.is_err() {
+                        continue;
+                    }
+                    let Some(nw) = assignment.borrow_and_update().network() else { continue };
+                    if nw != network {
+                        info!(network = %nw, "provider updated the network");
+                        network = nw;
+                        reporter.up(network.clone(), cur.path);
+                    }
+                }
+
+                _ = async { retry.as_mut().expect("guarded").await }, if retry.is_some() => {
+                    retry = None;
+                    info!("trying to move back to HTTP/3");
+                    upgrade = Some(dial_h3());
+                }
+
+                r = async { upgrade.as_mut().expect("guarded").await }, if upgrade.is_some() => {
+                    upgrade = None;
+                    grace = None;
+                    match r {
+                        Ok(s) => {
+                            self.selector().h3_up();
+                            // A packet still waiting on the HTTP/2 session
+                            // goes over the new one instead.
+                            outgoing.requeue();
+                            cur = Live::start(s, false, &link, &reporter);
+                            assignment = cur.session.assignment.clone();
+                            if let Some(nw) = cur.session.network() {
+                                network = nw;
+                            }
+                            pending = None;
+                            info!("moved back to HTTP/3 without a reconnect");
+                            reporter.up(network.clone(), cur.path);
+                        }
+                        Err(d) if *d.error.kind() == ErrorKind::CredentialRefused => {
+                            return d.error;
+                        }
+                        Err(d) => {
+                            let wait = self.selector().h3_failed();
+                            if let Some(p) = pending.take() {
+                                return Error::transient(format!(
+                                    "masque: the HTTP/2 session ended and moving back to HTTP/3 failed: {p} (HTTP/3: {})",
+                                    d.error
+                                ));
+                            }
+                            info!(error = %d.error, retry_in = ?wait, "HTTP/3 still unavailable; staying on HTTP/2");
+                            retry = Some(Box::pin(tokio::time::sleep(wait)));
+                        }
+                    }
+                }
+
+                _ = async { grace.as_mut().expect("guarded").await }, if grace.is_some() => {
+                    let p = pending.take().unwrap_or_else(|| Error::transient("masque: session ended"));
+                    return Error::transient(format!(
+                        "masque: the HTTP/2 session ended while moving back to HTTP/3, and HTTP/3 didn't follow within {:?}: {p}",
+                        self.cfg.timers.handoff_grace
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Handles the end of the current session. During a move back to
+    /// HTTP/3 it waits for the move; otherwise the attempt ends with the
+    /// returned error.
+    fn session_ended(
+        &self,
+        err: Error,
+        upgrading: bool,
+        pending: &mut Option<Error>,
+        grace: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    ) -> Option<Error> {
+        if upgrading {
+            if pending.is_none() {
+                debug!(error = %err, "HTTP/2 session ended during the move to HTTP/3");
+                *pending = Some(err);
+                // The provider ends the HTTP/2 session as it admits the HTTP/3
+                // one, so an end during the move is usually the handoff.
+                *grace = Some(Box::pin(tokio::time::sleep(self.cfg.timers.handoff_grace)));
+            }
+            return None;
+        }
+        warn!(error = %err, "session ended");
+        Some(err)
+    }
+}
+
+impl client::Tunnel for Tunnel {
+    fn run<'a>(
+        &'a self,
+        token: &'a BearerToken,
+        device: Arc<DeviceLink>,
+        reporter: Arc<Reporter>,
+    ) -> BoxFuture<'a, Error> {
+        Box::pin(self.attempt(token, device, reporter))
+    }
+}
+
+fn device_error(e: io::Error) -> Error {
+    Error::new(ErrorKind::Device, "device failed").with_source(e)
+}
+
+/// The packet the forward loop last read from the device, on its way out.
+struct Busy {
+    /// The packet as read, when it is being sent: a send that fails, or
+    /// that a move to HTTP/3 overtakes, holds it for the next session.
+    resend: Option<Bytes>,
+    done: BoxFuture<'static, Done>,
+}
+
+/// Owns the [`Busy`] packet, so that however the forward loop ends, a
+/// packet whose send did not finish is held for the next session.
+struct Outbound {
+    link: Arc<DeviceLink>,
+    busy: Option<Busy>,
+}
+
+impl Outbound {
+    /// Gives up a send in progress and holds its packet. A Packet Too Big
+    /// on its way to the device is left alone.
+    fn requeue(&mut self) {
+        if self.busy.as_ref().is_some_and(|b| b.resend.is_some())
+            && let Some(pkt) = self.busy.take().and_then(|b| b.resend)
+        {
+            self.link.hold(pkt);
+        }
+    }
+}
+
+impl Drop for Outbound {
+    fn drop(&mut self) {
+        self.requeue();
+    }
+}
+
+/// How a [`Busy`] packet ended.
+enum Done {
+    /// Sent, with its size.
+    Sent(usize),
+    /// Not sent: the session ended.
+    Unsent(Error),
+    /// A Packet Too Big was written to the device, or `None` when the
+    /// device didn't take it in time.
+    Replied(Option<io::Result<()>>),
+}
+
+/// Why a session's receive side stopped.
+struct End {
+    error: Error,
+    /// True when the device is gone, false when the session ended.
+    device: bool,
+}
+
+/// The session packets currently go through.
+struct Live {
+    session: Arc<Session>,
+    path: Path,
+    /// Moves packets from the session to the device. `None` once it
+    /// reported why it stopped.
+    receive: Option<BoxFuture<'static, End>>,
+}
+
+impl Live {
+    fn start(
+        session: Session,
+        fallback: bool,
+        link: &Arc<DeviceLink>,
+        reporter: &Arc<Reporter>,
+    ) -> Self {
+        let session = Arc::new(session);
+        let path = Path {
+            transport: session.transport,
+            fallback,
+        };
+        let receive = Box::pin(receive(session.clone(), link.clone(), reporter.clone()));
+        Self {
+            session,
+            path,
+            receive: Some(receive),
+        }
+    }
+}
+
+/// Moves packets from the session to the device until the session ends or
+/// the device is gone. A packet that fails the inbound rules, or that the
+/// device refuses, is dropped and counted; it never ends the session.
+async fn receive(session: Arc<Session>, link: Arc<DeviceLink>, reporter: Arc<Reporter>) -> End {
+    let mut burst = 0;
+    loop {
+        let pkt = match session.recv().await {
+            Ok(p) => p,
+            Err(e) => {
+                return End {
+                    error: e,
+                    device: false,
+                };
+            }
+        };
+        let prefix = session.assignment.borrow().prefix;
+        match inbound(&pkt, prefix) {
+            Err(why) => {
+                debug!(why, "dropping a packet from the provider");
+                reporter.dropped();
+            }
+            Ok(()) => match link.write(&pkt).await {
+                Ok(()) => reporter.received(pkt.len()),
+                Err(e) if device::is_gone(&e) => {
+                    return End {
+                        error: device_error(e),
+                        device: true,
+                    };
+                }
+                Err(e) => {
+                    debug!(error = %e, "device refused a packet from the provider");
+                    reporter.dropped();
+                }
+            },
+        }
+        // The provider can keep this side busy without a pause; the send
+        // side and the timers share its task.
+        burst += 1;
+        if burst == RECEIVE_BURST {
+            burst = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// The rules a packet from the provider passes before it goes to the
+/// device: a whole IPv6 header, and a destination inside the assigned
+/// prefix.
+fn inbound(pkt: &[u8], prefix: Option<Ipv6Net>) -> Result<(), &'static str> {
+    if pkt.len() < IPV6_HEADER || pkt[0] >> 4 != 6 {
+        return Err("not an IPv6 packet");
+    }
+    let mut dst = [0u8; 16];
+    dst.copy_from_slice(&pkt[24..40]);
+    match prefix {
+        Some(p) if p.contains(&Ipv6Addr::from(dst)) => Ok(()),
+        Some(_) => Err("destination outside the assigned prefix"),
+        None => Err("no assigned prefix"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::{Notify, mpsc, watch};
+
+    use super::*;
+    use crate::client::{Client, State};
+    use crate::device::{Device, DeviceIo, IoFuture};
+    use crate::masque::capsule::parse_route_advertisement;
+    use crate::masque::capsule::tests::range_v6;
+    use crate::masque::packet::tests::ipv6;
+    use crate::masque::session::{Assignment, EndSignal, SessionIo};
+
+    #[tokio::test(start_paused = true)]
+    async fn selector_backs_off_and_resets() {
+        let mut s = Selector {
+            base: Duration::from_secs(30),
+            wait: Duration::from_secs(30),
+            skip_until: None,
+        };
+        assert_eq!(s.skipped_for(), None);
+        s.h3_missed();
+        assert_eq!(s.skipped_for(), Some(Duration::from_secs(30)));
+        assert_eq!(s.h3_failed(), Duration::from_secs(60));
+        for _ in 0..10 {
+            s.h3_failed();
+        }
+        assert_eq!(s.wait, MAX_H3_RETRY);
+        s.h3_up();
+        assert_eq!(s.skipped_for(), None);
+        assert_eq!(s.wait, Duration::from_secs(30));
+    }
+
+    const PREFIX: &str = "2001:db8:1::/96";
+    const LOCAL: &str = "2001:db8:1::1";
+    const REMOTE: &str = "2001:db8:2::9";
+    /// Longer than any wait in these tests; time is paused.
+    const WAIT: Duration = Duration::from_secs(600);
+
+    /// A session's packet path with the provider's end in the test's hands.
+    struct FakeIo {
+        sent: mpsc::UnboundedSender<Bytes>,
+        inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
+        /// A send never completes, as on HTTP/2 without flow-control window.
+        stall: bool,
+    }
+
+    impl SessionIo for FakeIo {
+        fn max_packet(&self) -> usize {
+            1500
+        }
+
+        fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async move {
+                if self.stall {
+                    std::future::pending::<()>().await;
+                }
+                let _ = self.sent.send(packet);
+                Ok(())
+            })
+        }
+
+        fn recv(&self) -> BoxFuture<'_, Result<Bytes, Error>> {
+            Box::pin(async move {
+                match self.inbound.lock().await.recv().await {
+                    Some(p) => Ok(p),
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    /// The provider's end of a fake session.
+    struct Remote {
+        end: EndSignal,
+        sent: mpsc::UnboundedReceiver<Bytes>,
+        inbound: mpsc::UnboundedSender<Bytes>,
+        assignment: watch::Sender<Assignment>,
+    }
+
+    fn session(transport: Transport, stall: bool) -> (Session, Remote) {
+        let route = range_v6(
+            "2001:db8:2::".parse().unwrap(),
+            "2001:db8:2::ff".parse().unwrap(),
+            0,
+        );
+        let (assign_tx, assign_rx) = watch::channel(Assignment {
+            prefix: Some(PREFIX.parse().unwrap()),
+            ranges: Some(parse_route_advertisement(Bytes::from(route)).unwrap()),
+        });
+        let (sent_tx, sent_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (end, ended) = EndSignal::new();
+        let io = FakeIo {
+            sent: sent_tx,
+            inbound: tokio::sync::Mutex::new(in_rx),
+            stall,
+        };
+        let s = Session::new(transport, assign_rx, Box::new(io), ended, Vec::new());
+        let remote = Remote {
+            end,
+            sent: sent_rx,
+            inbound: in_tx,
+            assignment: assign_tx,
+        };
+        (s, remote)
+    }
+
+    fn tunnel() -> Tunnel {
+        Tunnel::new(Config::new("masque.example.net", "ns/vpc")).unwrap()
+    }
+
+    fn no_dial<'a>() -> Upgrade<'a> {
+        panic!("no move to HTTP/3 expected")
+    }
+
+    fn outbound_packet() -> Bytes {
+        Bytes::from(ipv6(LOCAL, REMOTE, 100, 64))
+    }
+
+    fn inbound_packet() -> Bytes {
+        Bytes::from(ipv6(REMOTE, LOCAL, 100, 64))
+    }
+
+    /// Runs `script` while the tunnel forwards; the tunnel must outlast it.
+    async fn during<T>(forward: impl Future<Output = Error>, script: impl Future<Output = T>) -> T {
+        tokio::pin!(forward);
+        tokio::select! {
+            e = &mut forward => panic!("the tunnel ended: {e}"),
+            t = tokio::time::timeout(WAIT, script) => t.expect("the script did not finish"),
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn until(client: &Client, what: &str, cond: impl Fn(&Client) -> bool) {
+        let start = Instant::now();
+        while !cond(client) {
+            assert!(start.elapsed() < WAIT, "never happened: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // The HTTP/2 session ends while the move to HTTP/3 is dialing, and the
+    // device has a packet. The loop must wait for the move rather than read
+    // the packet, fail to send it, hold it and read it back without ever
+    // yielding, which on a current-thread runtime hangs the process. The
+    // runtime gets its own thread so that a hang fails the test.
+    #[test]
+    fn h2_end_during_move_back_does_not_spin() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(h2_end_during_move_back());
+            let _ = done_tx.send(());
+        });
+        match done_rx.recv_timeout(Duration::from_secs(30)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the forward loop spun without yielding")
+            }
+            _ => {
+                if let Err(panic) = thread.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+
+    async fn h2_end_during_move_back() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h2, h2_remote) = session(Transport::H2, false);
+        let (h3, mut h3_remote) = session(Transport::H3, false);
+        let admit = Arc::new(Notify::new());
+        let next = Mutex::new(Some(h3));
+        let dials = AtomicUsize::new(0);
+        let dial = || -> Upgrade<'_> {
+            dials.fetch_add(1, Ordering::SeqCst);
+            let session = next.lock().unwrap().take();
+            let admit = admit.clone();
+            Box::pin(async move {
+                admit.notified().await;
+                Ok(session.expect("one dial"))
+            })
+        };
+        let forward = tunnel.forward(h2, true, true, &dial, link, reporter);
+        let got = during(forward, async {
+            until(&client, "fallback", |c| c.state() == State::Fallback).await;
+            tokio::time::sleep(DEFAULT_H3_RETRY + Duration::from_secs(1)).await;
+            assert_eq!(dials.load(Ordering::SeqCst), 1);
+            h2_remote
+                .end
+                .end(Error::transient("provider closed HTTP/2"));
+            tx.send(outbound_packet()).await.unwrap();
+            // Well inside the handoff grace.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(client.state(), State::Fallback);
+            admit.notify_one();
+            let got = h3_remote.sent.recv().await.unwrap();
+            settle().await;
+            assert!(h3_remote.sent.try_recv().is_err(), "sent twice");
+            got
+        })
+        .await;
+        let mut want = outbound_packet().to_vec();
+        want[7] -= 1;
+        assert_eq!(&got[..], &want[..]);
+        assert_eq!(client.state(), State::Up);
+        assert_eq!(client.stats().packets_out, 1);
+        assert_eq!(
+            client.stats().path.map(|p| p.transport),
+            Some(Transport::H3)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn move_back_resends_a_packet_stuck_on_http2() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h2, _h2_remote) = session(Transport::H2, true);
+        let (h3, mut h3_remote) = session(Transport::H3, false);
+        let next = Mutex::new(Some(h3));
+        let dial = || -> Upgrade<'_> {
+            let session = next.lock().unwrap().take();
+            Box::pin(async move { Ok(session.expect("one dial")) })
+        };
+        let forward = tunnel.forward(h2, true, true, &dial, link, reporter);
+        during(forward, async {
+            tx.send(outbound_packet()).await.unwrap();
+            let got = h3_remote.sent.recv().await.unwrap();
+            assert_eq!(got.len(), 100);
+            settle().await;
+            assert!(h3_remote.sent.try_recv().is_err(), "sent twice");
+        })
+        .await;
+        assert_eq!(client.state(), State::Up);
+        assert_eq!(client.stats().packets_out, 1);
+    }
+
+    // A send waiting on HTTP/2 flow control must not stop the loop from
+    // following the provider or noticing that the session ended.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_send_keeps_the_loop_running() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h2, remote) = session(Transport::H2, true);
+        let forward = tunnel.forward(h2, false, false, &no_dial, link.clone(), reporter);
+        let moved: Ipv6Net = "2001:db8:5::/96".parse().unwrap();
+        let script = async {
+            tx.send(outbound_packet()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            remote.assignment.send_modify(|a| a.prefix = Some(moved));
+            until(&client, "network update", |c| {
+                c.network().is_some_and(|n| n.prefix == moved)
+            })
+            .await;
+            remote.end.end(Error::transient("provider closed"));
+            Instant::now()
+        };
+        let (err, ended_at) = tokio::time::timeout(WAIT, async { tokio::join!(forward, script) })
+            .await
+            .expect("the loop was stuck behind the send");
+        assert!(err.to_string().contains("provider closed"), "{err}");
+        assert!(ended_at.elapsed() < Duration::from_secs(1));
+        // The packet that was never sent is held for the next session.
+        let held = tokio::time::timeout(WAIT, link.next()).await.unwrap();
+        assert_eq!(held.unwrap(), outbound_packet());
+        assert_eq!(client.stats().packets_out, 0);
+    }
+
+    // A Packet Too Big that the application doesn't take must not stop
+    // the loop: it is dropped after a wait.
+    #[tokio::test(start_paused = true)]
+    async fn untaken_packet_too_big_keeps_the_loop_running() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, mut rx) = Device::packets(1);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h3, mut remote) = session(Transport::H3, false);
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        during(forward, async {
+            // Fill the application's queue, which nothing reads.
+            remote.inbound.send(inbound_packet()).unwrap();
+            until(&client, "inbound packet", |c| c.stats().packets_in == 1).await;
+            let big = Bytes::from(ipv6(LOCAL, REMOTE, 1600, 64));
+            tx.send(big).await.unwrap();
+            tx.send(outbound_packet()).await.unwrap();
+            let start = Instant::now();
+            let got = remote.sent.recv().await.unwrap();
+            assert_eq!(got.len(), 100);
+            assert_eq!(start.elapsed(), REPLY_WAIT);
+        })
+        .await;
+        assert_eq!(client.stats().dropped, 1);
+        assert_eq!(rx.try_recv().unwrap(), inbound_packet());
+        assert!(rx.try_recv().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn packet_too_big_reaches_the_application() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, mut rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h3, _remote) = session(Transport::H3, false);
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        let ptb = during(forward, async {
+            tx.send(Bytes::from(ipv6(LOCAL, REMOTE, 1600, 64)))
+                .await
+                .unwrap();
+            rx.recv().await.unwrap()
+        })
+        .await;
+        assert_eq!(ptb.len(), 1280);
+        assert_eq!(ptb[40], 2);
+        assert_eq!(client.stats().dropped, 1);
+    }
+
+    /// A device that refuses its first write the way a TUN interface
+    /// refuses a packet, and keeps the rest.
+    struct Picky {
+        writes: AtomicUsize,
+        kept: Mutex<Vec<Bytes>>,
+    }
+
+    impl DeviceIo for Arc<Picky> {
+        fn read(&self) -> IoFuture<'_, Bytes> {
+            Box::pin(std::future::pending())
+        }
+
+        fn write<'a>(&'a self, packet: &'a [u8]) -> IoFuture<'a, ()> {
+            Box::pin(async move {
+                if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "EINVAL"));
+                }
+                self.kept
+                    .lock()
+                    .unwrap()
+                    .push(Bytes::copy_from_slice(packet));
+                Ok(())
+            })
+        }
+    }
+
+    // Packets from the provider that fail the inbound rules, or that the
+    // device refuses, are dropped; the tunnel stays up.
+    #[tokio::test(start_paused = true)]
+    async fn refused_inbound_packets_are_dropped() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let picky = Arc::new(Picky {
+            writes: AtomicUsize::new(0),
+            kept: Mutex::new(Vec::new()),
+        });
+        let link = Arc::new(DeviceLink::new(Device::from_io(picky.clone(), "test")));
+        let (h3, remote) = session(Transport::H3, false);
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        during(forward, async {
+            for bad in [
+                Bytes::new(),
+                Bytes::from_static(&[0x45; 60]),
+                Bytes::from_static(&[0x60; 10]),
+                Bytes::from(ipv6(REMOTE, "2001:db8:9::1", 100, 64)),
+            ] {
+                remote.inbound.send(bad).unwrap();
+            }
+            // The device refuses the first packet it is given.
+            remote.inbound.send(inbound_packet()).unwrap();
+            remote.inbound.send(inbound_packet()).unwrap();
+            until(&client, "delivery", |c| c.stats().packets_in == 1).await;
+            settle().await;
+        })
+        .await;
+        assert_eq!(client.stats().dropped, 5);
+        assert_eq!(client.stats().bytes_in, 100);
+        assert_eq!(*picky.kept.lock().unwrap(), vec![inbound_packet()]);
+        assert_eq!(picky.writes.load(Ordering::SeqCst), 2);
+        assert_eq!(client.state(), State::Up);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_that_is_gone_ends_the_tunnel() {
+        let tunnel = tunnel();
+        let (reporter, _client) = Reporter::detached();
+        let (dev, _tx, rx) = Device::packets(1);
+        drop(rx);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h3, remote) = session(Transport::H3, false);
+        remote.inbound.send(inbound_packet()).unwrap();
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        let err = tokio::time::timeout(WAIT, forward).await.unwrap();
+        assert_eq!(err.kind(), &ErrorKind::Device);
+    }
+
+    // The receive side runs inside the forward future, so dropping the
+    // future ends deliveries at once: nothing is left running to make one.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_reaches_the_device_after_the_future_is_dropped() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let d = delivered.clone();
+        let (dev, _tx) = Device::packets_with_callback(1, move |_| {
+            d.fetch_add(1, Ordering::SeqCst);
+        });
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h3, remote) = session(Transport::H3, false);
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        during(forward, async {
+            remote.inbound.send(inbound_packet()).unwrap();
+            until(&client, "delivery", |c| c.stats().packets_in == 1).await;
+        })
+        .await;
+        // The session went with the future, so its queue may be closed.
+        for _ in 0..3 {
+            let _ = remote.inbound.send(inbound_packet());
+        }
+        settle().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        assert_eq!(client.stats().packets_in, 1);
+    }
+
+    // A flood from the provider must leave the send side its turns.
+    #[tokio::test(start_paused = true)]
+    async fn inbound_flood_does_not_starve_outbound() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx) = Device::packets_with_callback(4, |_| {});
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h3, mut remote) = session(Transport::H3, false);
+        let total = u64::from(RECEIVE_BURST) * 20;
+        for _ in 0..total {
+            remote.inbound.send(inbound_packet()).unwrap();
+        }
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        during(forward, async {
+            tx.send(outbound_packet()).await.unwrap();
+            remote.sent.recv().await.unwrap();
+            assert!(client.stats().packets_in < total, "the flood ran first");
+            until(&client, "the flood", |c| c.stats().packets_in == total).await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn inbound_rules() {
+        let prefix: Option<Ipv6Net> = Some(PREFIX.parse().unwrap());
+        assert_eq!(inbound(&inbound_packet(), prefix), Ok(()));
+        assert!(inbound(&[], prefix).is_err());
+        assert!(inbound(&[0x60; 39], prefix).is_err());
+        assert!(inbound(&[0x45; 60], prefix).is_err());
+        assert!(inbound(&ipv6(REMOTE, "2001:db8:1:1::1", 60, 64), prefix).is_err());
+        assert!(inbound(&ipv6(REMOTE, "ff02::1", 60, 64), prefix).is_err());
+        assert!(inbound(&inbound_packet(), None).is_err());
+        // A header alone is a whole packet.
+        assert_eq!(inbound(&ipv6(REMOTE, LOCAL, 40, 1), prefix), Ok(()));
+    }
+}

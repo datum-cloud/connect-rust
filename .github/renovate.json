@@ -1,0 +1,41 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "local>datum-cloud/.github:renovate-config",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      "description": "Group every crate minor update into one pull request, as the shared preset does for Go modules and npm packages.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor"],
+      "groupName": "Rust crates",
+      "groupSlug": "cargo-minor"
+    },
+    {
+      "description": "Group every crate patch update into one pull request of its own, so it opens without waiting for the minor updates' approval.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Rust crates",
+      "groupSlug": "cargo-patch"
+    },
+    {
+      "description": "The stable toolchain in rust-toolchain.toml is a CI tool: it decides what rustfmt and clippy accept, not what ships, and the minimum Rust version in Cargo.toml is checked separately. Its minor updates open without approval, in the shared preset's CI tools group, after the same two-day hold.",
+      "matchManagers": ["rust-toolchain"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "CI and build tools",
+      "groupSlug": "ci-tools",
+      "dependencyDashboardApproval": false,
+      "minimumReleaseAge": "2 days"
+    },
+    {
+      "description": "The nightly toolchain the fuzzer runs on (RUST_NIGHTLY_VERSION in Taskfile.yaml) has a new release every day. Move it once a month, in a pull request of its own, without approval.",
+      "matchDatasources": ["rust-version"],
+      "matchDepNames": ["rust-nightly"],
+      "groupName": "Rust nightly",
+      "groupSlug": "rust-nightly",
+      "schedule": ["* * 1 * *"],
+      "dependencyDashboardApproval": false
+    }
+  ]
+}

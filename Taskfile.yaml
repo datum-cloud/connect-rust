@@ -1,0 +1,346 @@
+version: '3'
+
+# The example:* tasks read their settings from the environment or from .env
+# (copy .env.example).
+dotenv: ['.env']
+
+vars:
+  # The C compiler for the FFI smoke test. Override with CC=...
+  CC: '{{.CC | default "gcc"}}'
+  # Where cargo writes its output: CARGO_TARGET_DIR when it is set.
+  TARGET_ROOT: '{{.CARGO_TARGET_DIR | default (print .ROOT_DIR "/target")}}'
+  TARGET_DIR: '{{.TARGET_ROOT}}/debug'
+  # Libraries the static C library needs from the system.
+  STATIC_LIBS: '{{if eq OS "darwin"}}-framework Security -framework CoreFoundation -framework SystemConfiguration -lc++ -liconv{{else}}-lpthread -ldl -lm{{end}}'
+  SHARED_LIB: '{{if eq OS "darwin"}}libdatum_connect.dylib{{else}}libdatum_connect.so{{end}}'
+  # Targets the libraries must compile for from a Linux host. ring compiles
+  # C for the target, so other targets need that target's sysroot: CI
+  # builds them on native runners (Linux arm64, macOS, Windows), on macOS
+  # (iOS, `task build:ios`) and with the NDK (Android, `task build:android`).
+  CROSS_TARGETS: '{{.CROSS_TARGETS | default "x86_64-unknown-linux-musl"}}'
+  IOS_TARGETS: aarch64-apple-ios aarch64-apple-ios-sim
+  ANDROID_TARGETS: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+  # The same three, as the ABI names cargo-ndk takes.
+  ANDROID_ABIS: arm64-v8a armeabi-v7a x86_64
+
+  # The stable toolchain is pinned in rust-toolchain.toml and the minimum
+  # Rust version in Cargo.toml (`rust-version`). The fuzzer needs a nightly.
+  # renovate: datasource=rust-version depName=rust-nightly packageName=rust
+  RUST_NIGHTLY_VERSION: 'nightly-2026-12-01'
+
+  # Tools the tasks call. `task tools` installs these versions, and CI
+  # installs the same ones from `task tools:list`.
+  # renovate: datasource=crate depName=cbindgen
+  CBINDGEN_VERSION: '0.29.4'
+  # renovate: datasource=crate depName=cargo-deny
+  CARGO_DENY_VERSION: '0.22.2'
+  # renovate: datasource=crate depName=cargo-audit
+  CARGO_AUDIT_VERSION: '0.23.0'
+  # renovate: datasource=crate depName=cargo-about
+  CARGO_ABOUT_VERSION: '0.9.3'
+  # renovate: datasource=crate depName=cargo-fuzz
+  CARGO_FUZZ_VERSION: '0.13.2'
+  # renovate: datasource=crate depName=cargo-ndk
+  CARGO_NDK_VERSION: '4.1.2'
+
+tasks:
+  default:
+    silent: true
+    cmds:
+      - task --list
+
+  ##
+  ## Development
+  ##
+  fmt:
+    desc: Format code
+    cmds:
+      - cargo fmt --all
+      - cargo fmt --manifest-path fuzz/Cargo.toml
+
+  fmt:check:
+    desc: Check formatting
+    cmds:
+      - cargo fmt --all --check
+      - cargo fmt --manifest-path fuzz/Cargo.toml --check
+
+  lint:
+    desc: Run clippy
+    cmds:
+      - cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - cargo clippy --locked -p datum-connect --all-targets --no-default-features -- -D warnings
+
+  build:
+    desc: Build the workspace
+    cmds:
+      - cargo build --locked --workspace
+
+  clean:
+    desc: Remove build output
+    cmds:
+      - cargo clean
+      # The fuzz crate is its own workspace. Its corpus and artifacts stay:
+      # they hold the inputs the fuzzer found.
+      - cargo clean --manifest-path fuzz/Cargo.toml
+      - rm -rf datum-connect-ffi/tests/node_modules .task
+
+  header:
+    desc: Regenerate the C header
+    dir: datum-connect-ffi
+    cmds:
+      - cbindgen -q --config cbindgen.toml --output include/datum_connect.h
+
+  header:check:
+    desc: Check the C header is current
+    dir: datum-connect-ffi
+    cmds:
+      - |
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' EXIT
+        cbindgen -q --config cbindgen.toml --output "$tmp"
+        if ! diff -u include/datum_connect.h "$tmp"; then
+          echo "include/datum_connect.h is stale: run 'task header'"; exit 1
+        fi
+
+  tools:
+    desc: Install the pinned versions of the tools the tasks call
+    cmds:
+      - >-
+        cargo install --locked
+        cbindgen@{{.CBINDGEN_VERSION}}
+        cargo-deny@{{.CARGO_DENY_VERSION}}
+        cargo-audit@{{.CARGO_AUDIT_VERSION}}
+        cargo-fuzz@{{.CARGO_FUZZ_VERSION}}
+        cargo-ndk@{{.CARGO_NDK_VERSION}}
+      - cargo install --locked --features cli cargo-about@{{.CARGO_ABOUT_VERSION}}
+
+  tools:list:
+    desc: Print pinned tools as name@version (SET=ci, notice, fuzz or mobile)
+    silent: true
+    vars:
+      SET: '{{.SET | default "ci"}}'
+      LISTS:
+        map:
+          ci: 'cbindgen@{{.CBINDGEN_VERSION}},cargo-deny@{{.CARGO_DENY_VERSION}},cargo-audit@{{.CARGO_AUDIT_VERSION}},cargo-about@{{.CARGO_ABOUT_VERSION}}'
+          notice: 'cargo-about@{{.CARGO_ABOUT_VERSION}}'
+          fuzz: 'cargo-fuzz@{{.CARGO_FUZZ_VERSION}}'
+          mobile: 'cargo-ndk@{{.CARGO_NDK_VERSION}}'
+    preconditions:
+      - sh: test -n "{{index .LISTS .SET}}"
+        msg: 'SET must be ci, notice, fuzz or mobile'
+    cmds:
+      - echo "{{index .LISTS .SET}}"
+
+  # Installs a toolchain other than the one rust-toolchain.toml pins, when
+  # it is missing.
+  toolchain:
+    internal: true
+    requires:
+      vars: [TOOLCHAIN]
+    status:
+      - rustup toolchain list | grep -q "^{{.TOOLCHAIN}}-"
+    cmds:
+      - rustup toolchain install {{.TOOLCHAIN}} --profile minimal --no-self-update
+
+  ##
+  ## Tests
+  ##
+  test:
+    desc: Run unit and conformance tests
+    cmds:
+      - cargo test --locked --workspace --all-features
+      - cargo test --locked -p datum-connect --doc
+      - cargo test --locked -p datum-connect --no-default-features --doc
+
+  test:smoke:
+    desc: Smoke-test the C library
+    deps: [build]
+    cmds:
+      - mkdir -p {{.TARGET_ROOT}}/smoke
+      # When the Linux library carries a versioned SONAME, the loader looks
+      # for that name, so give it one next to the library.
+      - cmd: |
+          soname=$(objdump -p "{{.TARGET_DIR}}/{{.SHARED_LIB}}" | awk '$1 == "SONAME" { print $2 }')
+          if [ -n "$soname" ] && [ "$soname" != "{{.SHARED_LIB}}" ]; then
+            ln -sf "{{.SHARED_LIB}}" "{{.TARGET_DIR}}/$soname"
+          fi
+        platforms: [linux]
+      - >-
+        {{.CC}} -std=c11 -Wall -Wextra -Werror -Idatum-connect-ffi/include
+        datum-connect-ffi/tests/smoke.c -o {{.TARGET_ROOT}}/smoke/smoke-dynamic
+        -L{{.TARGET_DIR}} -ldatum_connect -Wl,-rpath,{{.TARGET_DIR}}
+      - >-
+        {{.CC}} -std=c11 -Wall -Wextra -Werror -Idatum-connect-ffi/include
+        datum-connect-ffi/tests/smoke.c -o {{.TARGET_ROOT}}/smoke/smoke-static
+        {{.TARGET_DIR}}/libdatum_connect.a {{.STATIC_LIBS}}
+      - '{{.TARGET_ROOT}}/smoke/smoke-dynamic {{.TARGET_DIR}}/testprovider'
+      - '{{.TARGET_ROOT}}/smoke/smoke-static {{.TARGET_DIR}}/testprovider'
+      - python3 -I datum-connect-ffi/tests/smoke.py {{.TARGET_DIR}}/{{.SHARED_LIB}} {{.TARGET_DIR}}/testprovider
+      - cd datum-connect-ffi/tests && npm ci --no-audit --no-fund --silent
+      - node datum-connect-ffi/tests/smoke.mjs {{.TARGET_DIR}}/{{.SHARED_LIB}} {{.TARGET_DIR}}/testprovider
+
+  test:privileged:
+    desc: Run TUN and netconfig tests
+    platforms: [linux]
+    cmds:
+      - cargo test --locked -p datum-connect --all-features --test privileged --no-run
+      - unshare -rn cargo test --locked --offline -p datum-connect --all-features --test privileged -- --ignored
+      - cargo test --locked -p datum-connect --all-features --lib --no-run
+      - unshare -rn cargo test --locked --offline -p datum-connect --all-features --lib privileged -- --ignored
+      - cargo test --locked -p datum-connect-ffi --all-features --lib --no-run
+      - unshare -rn cargo test --locked --offline -p datum-connect-ffi --all-features --lib privileged -- --ignored
+
+  ##
+  ## Examples
+  ##
+  example:probe:
+    desc: Run the probe example
+    preconditions: &example-preconditions
+      - sh: test -n "$MASQUE_AUTHORITY"
+        msg: Set MASQUE_AUTHORITY, in the environment or .env
+    cmds:
+      - cargo run --locked -q -p datum-connect --example probe -- {{.CLI_ARGS}}
+
+  example:tunnel:
+    desc: Run the tunnel example with sudo
+    platforms: [linux]
+    preconditions: *example-preconditions
+    interactive: true
+    cmds:
+      # Build as the user and run only the program as root, so the build
+      # output never ends up owned by root.
+      - cargo build --locked -q -p datum-connect --example tunnel --features netconfig
+      - sudo -E {{.TARGET_DIR}}/examples/tunnel {{if .CLI_ARGS}}-- {{.CLI_ARGS}}{{end}}
+
+  ##
+  ## Supply chain and portability
+  ##
+  deny:
+    desc: Run cargo deny
+    cmds:
+      - cargo deny --locked check
+
+  audit:
+    desc: Run cargo audit
+    cmds:
+      - cargo audit
+
+  notice:
+    desc: Regenerate NOTICE
+    cmds:
+      - cargo about generate --locked --all-features --manifest-path datum-connect-ffi/Cargo.toml -c datum-connect-ffi/about.toml datum-connect-ffi/about.hbs -o "{{.NOTICE_OUT | default "NOTICE"}}"
+
+  notice:check:
+    desc: Check the shipped third-party notices are current
+    cmds:
+      - |
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' EXIT
+        task notice NOTICE_OUT="$tmp"
+        if ! diff -q NOTICE "$tmp"; then
+          echo "NOTICE is stale: run 'task notice'"; exit 1
+        fi
+
+  build:cross:
+    desc: Check cross-compilation
+    cmds:
+      - rustup target add {{.CROSS_TARGETS}}
+      - for: { var: CROSS_TARGETS }
+        cmd: cargo check --locked -p datum-connect -p datum-connect-ffi --target {{.ITEM}}
+
+  build:ios:
+    desc: Build the C library for iOS
+    platforms: [darwin]
+    cmds:
+      - rustup target add {{.IOS_TARGETS}}
+      - for: { var: IOS_TARGETS }
+        cmd: cargo build --locked --release -p datum-connect-ffi --target {{.ITEM}}
+
+  build:android:
+    desc: Build the C library for Android
+    preconditions:
+      - sh: test -n "$ANDROID_NDK_HOME"
+        msg: Set ANDROID_NDK_HOME to an Android NDK
+      - sh: cargo ndk --version
+        msg: cargo-ndk is missing (`task tools` installs it)
+    cmds:
+      - rustup target add {{.ANDROID_TARGETS}}
+      - cargo ndk{{range splitList " " .ANDROID_ABIS}} -t {{.}}{{end}} build --locked --release -p datum-connect-ffi
+
+  msrv:
+    desc: Check the minimum Rust version
+    vars:
+      # The one copy of the version is rust-version in Cargo.toml.
+      MSRV:
+        sh: sed -n 's/^rust-version *= *"\(.*\)".*/\1/p' Cargo.toml
+    preconditions:
+      - sh: test -n "{{.MSRV}}"
+        msg: No rust-version in Cargo.toml
+    cmds:
+      - task: toolchain
+        vars: { TOOLCHAIN: '{{.MSRV}}' }
+      - cargo +{{.MSRV}} check --locked --workspace --all-targets --all-features
+
+  fuzz:list:
+    desc: List the fuzz targets
+    silent: true
+    cmds:
+      - for f in fuzz/fuzz_targets/*.rs; do basename "$f" .rs; done
+
+  fuzz:check:
+    desc: Check fuzz targets compile
+    dir: fuzz
+    cmds:
+      - cargo check --locked --bins
+
+  fuzz:
+    desc: Run the fuzz targets (FUZZ_TARGET for one, FUZZ_SECONDS for each)
+    vars:
+      FUZZ_SECONDS: '{{.FUZZ_SECONDS | default "60"}}'
+      # Every file in fuzz/fuzz_targets is a target, unless one is named.
+      TARGETS:
+        sh: |
+          if [ -n "{{.FUZZ_TARGET}}" ]; then
+            echo "{{.FUZZ_TARGET}}"
+          else
+            for f in fuzz/fuzz_targets/*.rs; do basename "$f" .rs; done
+          fi
+    cmds:
+      - task: toolchain
+        vars: { TOOLCHAIN: '{{.RUST_NIGHTLY_VERSION}}' }
+      # `cargo fuzz run` has no --locked, so this check is what fails on a
+      # stale fuzz/Cargo.lock, before the fuzzer builds anything.
+      - cargo +{{.RUST_NIGHTLY_VERSION}} check --locked --manifest-path fuzz/Cargo.toml --bins
+      # The fuzzer writes what it finds to fuzz/corpus/<target>, which is
+      # local state, and also reads the committed seeds in
+      # fuzz/seeds/<target>. A crash lands in fuzz/artifacts/<target>.
+      - for: { var: TARGETS }
+        cmd: |
+          corpus="{{.ROOT_DIR}}/fuzz/corpus/{{.ITEM}}"
+          seeds="{{.ROOT_DIR}}/fuzz/seeds/{{.ITEM}}"
+          mkdir -p "$corpus"
+          if [ -d "$seeds" ]; then
+            cargo +{{.RUST_NIGHTLY_VERSION}} fuzz run {{.ITEM}} "$corpus" "$seeds" -- -max_total_time={{.FUZZ_SECONDS}}
+          else
+            cargo +{{.RUST_NIGHTLY_VERSION}} fuzz run {{.ITEM}} "$corpus" -- -max_total_time={{.FUZZ_SECONDS}}
+          fi
+
+  ##
+  ## CI
+  ##
+  # The checks of the CI workflow's main job, in the same order. CI runs
+  # the rest as jobs of their own: test:privileged and build:cross (Linux),
+  # test and test:smoke on other platforms, build:ios, build:android, msrv
+  # and fuzz.
+  ci:
+    desc: Run local CI checks
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: header:check
+      - task: notice:check
+      - task: test
+      - task: test:smoke
+      - task: fuzz:check
+      - task: deny
+      - task: audit

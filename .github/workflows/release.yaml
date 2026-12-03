@@ -1,0 +1,226 @@
+name: Release
+
+# Attaches the C library to a published release, so C, Python and Node.js
+# users don't need a Rust toolchain. Each archive holds the shared and
+# static libraries, the header, LICENSE and NOTICE. The release also gets
+# the archives' SHA-256 checksums and a build provenance attestation for
+# each archive (check one with `gh attestation verify <archive> --repo
+# <owner>/<repo>`).
+#
+# The release tag is `v` and the crate version, such as v0.1.0. On a pull
+# request the workflow builds and tests the archives and publishes nothing.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yaml'
+      - 'datum-connect/**'
+      - 'datum-connect-ffi/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'Taskfile.yaml'
+      - 'LICENSE'
+      - 'NOTICE'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach to
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  # renovate: datasource=github-releases depName=go-task/task
+  TASK_VERSION: '3.53.1'
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name || inputs.tag || 'preview' }}
+  # The newest glibc a Linux archive may need: that of the Ubuntu 22.04
+  # runners it is built on. The README states this floor.
+  GLIBC_FLOOR: '2.35'
+
+jobs:
+  verify:
+    name: Check the version and NOTICE
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      # An archive named for one version must not hold another.
+      - name: Check the tag matches the crate version
+        if: github.event_name != 'pull_request'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "datum-connect-ffi") | .version')
+          test -n "$version"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match the crate version $version: expected v$version"
+            exit 1
+          fi
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the pinned tool versions
+        id: tools
+        run: echo "list=$(task tools:list SET=notice)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      - name: Verify NOTICE
+        run: task notice:check
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04, the oldest hosted runner, for the lowest glibc
+          # requirement: see GLIBC_FLOOR.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      NAME: libdatum_connect-${{ github.event.release.tag_name || inputs.tag || 'preview' }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
+      # rustc reports the system libraries the static library needs; the
+      # archive test below links with exactly those.
+      - name: Build
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo rustc --locked --release -p datum-connect-ffi --lib --target "$TARGET" \
+            -- --print native-static-libs 2>&1 | tee build.log
+          sed -n 's/^.*native-static-libs: *//p' build.log | tail -n 1 > static-libs.txt
+          test -s static-libs.txt
+          echo "Static library needs: $(cat static-libs.txt)"
+      - name: Package
+        run: |
+          out="target/$TARGET/release"
+          mkdir -p "dist/$NAME/lib" "dist/$NAME/include"
+          case "$RUNNER_OS" in
+            Linux) libs=(libdatum_connect.so libdatum_connect.a) ;;
+            macOS) libs=(libdatum_connect.dylib libdatum_connect.a) ;;
+            Windows) libs=(datum_connect.dll datum_connect.dll.lib datum_connect.lib) ;;
+            *) exit 1 ;;
+          esac
+          for f in "${libs[@]}"; do
+            test -s "$out/$f"
+            cp "$out/$f" "dist/$NAME/lib/"
+          done
+          if [ "$RUNNER_OS" = Linux ]; then
+            # A versioned SONAME (libdatum_connect.so.<ABI version>) is the
+            # name the loader looks for: ship the library under it, and
+            # libdatum_connect.so as the link the linker uses.
+            soname=$(objdump -p "$out/libdatum_connect.so" | awk '$1 == "SONAME" { print $2 }')
+            if [ -n "$soname" ] && [ "$soname" != libdatum_connect.so ]; then
+              mv "dist/$NAME/lib/libdatum_connect.so" "dist/$NAME/lib/$soname"
+              ln -s "$soname" "dist/$NAME/lib/libdatum_connect.so"
+            fi
+          fi
+          cp datum-connect-ffi/include/datum_connect.h "dist/$NAME/include/"
+          cp LICENSE NOTICE "dist/$NAME/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip "$NAME.zip" "$NAME" >/dev/null
+          else
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+      - name: Check the glibc the library needs
+        if: runner.os == 'Linux'
+        run: |
+          needs=$(objdump -T "target/$TARGET/release/libdatum_connect.so" |
+            grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
+          echo "The shared library needs glibc $needs; the documented floor is $GLIBC_FLOOR"
+          test -n "$needs"
+          newest=$(printf '%s\n%s\n' "$needs" "$GLIBC_FLOOR" | sort -V | tail -n 1)
+          if [ "$newest" != "$GLIBC_FLOOR" ]; then
+            echo "::error::The library needs glibc $needs, newer than the documented floor $GLIBC_FLOOR"
+            exit 1
+          fi
+      # Unpacks the archive and builds a C program against it with CMake,
+      # linked once with the shared library and once with the static one.
+      - name: Test the archived C library
+        run: |
+          mkdir unpacked
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x "dist/$NAME.zip" -ounpacked >/dev/null
+          else
+            tar -xzf "dist/$NAME.tar.gz" -C unpacked
+          fi
+          version=()
+          if [ "$TAG" != preview ]; then
+            version=(-DSDK_VERSION="${TAG#v}")
+          fi
+          cmake -S datum-connect-ffi/tests/archive -B consumer \
+            -DSDK_ROOT="$PWD/unpacked/$NAME" \
+            -DSTATIC_LIBS_FILE="$PWD/static-libs.txt" \
+            "${version[@]}"
+          cmake --build consumer --config Release
+          export PATH="$PWD/unpacked/$NAME/lib:$PATH"
+          ctest --test-dir consumer -C Release --output-on-failure
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  upload:
+    if: github.event_name != 'pull_request'
+    name: Attest and attach to the release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # This job runs no code from the repository: it only signs and uploads
+    # what the build jobs made, so the write permissions stay here.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          sha256sum -- *.tar.gz *.zip > "libdatum_connect-${TAG}-SHA256SUMS"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
