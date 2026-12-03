@@ -74,9 +74,11 @@ connect-rust/
 │   ├── include/datum_connect.h   generated, checked in, diffed in CI
 │   └── tests/                    C, Python (ctypes) and Node.js (koffi) smoke tests; archive/, a CMake consumer of a release archive
 ├── datum-connect-conformance/    test provider (library and binary) and the contract's scenarios
-│   ├── scenarios.txt             the contract's scenario IDs
+│   ├── contract.md               the SDK contract at the pinned revision
+│   ├── src/contract.rs           the pin, the scenarios and the blocked list
 │   ├── src/provider/             CONNECT-IP over HTTP/3 and HTTP/2, controllable between steps
 │   ├── src/bin/testprovider.rs   the provider as a process, for the FFI smoke tests
+│   ├── src/bin/conformance-report.rs  the per-scenario report from cargo test output
 │   └── tests/                    one test per scenario ID, plus the coverage check
 └── fuzz/                         cargo-fuzz targets, outside the workspace
     ├── fuzz_targets/             capsules, network, packet_filter, refusal, grant
@@ -571,9 +573,11 @@ The `testprovider` binary wraps it with a small control protocol over stdin (one
 
 Every contract scenario has a Rust test named after its ID (`core_07_refused_credential_refetched_once_and_tried_at_once`). Scenarios run against the test provider, with time-dependent values shortened through the `test-hooks` feature (stable window, assignment wait, handoff grace) or through public config (`Backoff`, `h3_retry`). Tests never sleep to wait for a state. They wait on events with a deadline.
 
-`scenarios.txt` lists the 60 scenario IDs of contract version 0.1, and `tests/coverage.rs` is the gate. It fails if an ID has no test that runs, if a function named after an ID is not a real test (it has no `#[test]` or `#[tokio::test]`), or if a test names an ID that isn't in the list. An ignored test counts only for an ID listed in the gate's `BLOCKED`, and such a scenario is reported as blocked, never as passed. When the contract changes, the list and the pinned `CONTRACT_VERSION` change together. The suite is what lets a release claim a contract version.
+`contract.md` is a copy of the contract at the enhancements commit that `src/contract.rs` pins (`REVISION`), and its Conformance section is where the 60 scenario IDs of contract version 0.1 come from. `tests/coverage.rs` is the gate. It fails if an ID has no test that runs, if a function named after an ID is not a real test (it has no `#[test]` or `#[tokio::test]`), if a test names an ID that the contract doesn't have, or if the copy's contract version isn't `CONTRACT_VERSION`. An ignored test counts only for an ID listed in `contract::BLOCKED`, and such a scenario is reported as blocked, never as passed. To move to a new contract revision, replace the copy, update `REVISION` (and `CONTRACT_VERSION` when the version changes), and add or rename the tests of the scenarios that changed. The suite is what lets a release claim a contract version.
 
 CORE-12 (`Replaced`) is the one blocked scenario. It can't run against any provider yet: the contract doesn't define how a provider signals a replaced session, and this SDK doesn't invent a wire signal for it. The client's handling of `Replaced` (terminal state, the run ends with `Replaced`) is tested with the fake tunnel, and the end-to-end scenario is an ignored test that `BLOCKED` lists. See [Open questions](#open-questions).
+
+`task conformance` runs the suite and writes each scenario's result, with the tests behind it, to `conformance-report.md`. It fails when any test fails or a scenario that isn't blocked has no test that ran and passed. `task conformance:contract` checks that `contract.md` is the upstream document at `REVISION`. The Conformance workflow (`.github/workflows/conformance.yaml`) runs both on every pull request and push to `main`, puts the report in the run's summary, and uploads it with the raw `cargo test` output.
 
 ### Other tests
 
