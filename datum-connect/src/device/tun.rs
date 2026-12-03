@@ -66,7 +66,12 @@ impl Device {
     /// Administrator on Windows. Without them it fails with
     /// [`ErrorKind::Device`].
     ///
+    /// On Android and iOS an application can't create one; the OS VPN
+    /// framework hands it over instead, so use [`Device::from_fd`]. There
+    /// this fails with [`ErrorKind::Unsupported`].
+    ///
     /// Must be called within a Tokio runtime.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn tun(name: Option<&str>, mtu: u16) -> Result<(Device, String), Error> {
         let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
         if let Some(name) = name {
@@ -79,6 +84,18 @@ impl Device {
             .name()
             .map_err(|e| device_error("read TUN interface name", e))?;
         Ok((Device::from_io(TunIo::new(dev), "tun"), name))
+    }
+
+    /// See the other platforms' `tun`: an application can't create a TUN
+    /// interface here, so this always fails with [`ErrorKind::Unsupported`].
+    /// Use [`Device::from_fd`] with the descriptor the OS VPN framework
+    /// hands over.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn tun(_name: Option<&str>, _mtu: u16) -> Result<(Device, String), Error> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "device: creating a TUN interface is not supported on this platform; use Device::from_fd",
+        ))
     }
 
     /// Uses a virtual interface that an OS VPN framework handed over as a

@@ -593,7 +593,10 @@ void datum_connect_credential_source_free(struct datum_connect_credential_source
 // Creates a TUN interface with the given MTU, named `name`, or named by
 // the system when `name` is empty. Needs the privileges the platform asks
 // for; without them it fails with `DATUM_CONNECT_ERR_DEVICE`.
-// `datum_connect_device_name` gives the name.
+// `datum_connect_device_name` gives the name. On Android and iOS it
+// fails with `DATUM_CONNECT_ERR_UNSUPPORTED`: use
+// `datum_connect_device_from_fd` with the descriptor the OS VPN framework
+// hands over.
 datum_connect_status datum_connect_device_tun_create(const char *name,
                                                      size_t len,
                                                      uint16_t mtu,
