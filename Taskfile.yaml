@@ -245,8 +245,11 @@ tasks:
     desc: Check cross-compilation
     cmds:
       - rustup target add {{.CROSS_TARGETS}}
+      # ring compiles C for the target. Without a cross gcc such as
+      # x86_64-linux-musl-gcc on PATH, clang does it; set TARGET_CC to use
+      # another compiler.
       - for: { var: CROSS_TARGETS }
-        cmd: cargo check --locked -p datum-connect -p datum-connect-ffi --target {{.ITEM}}
+        cmd: TARGET_CC="${TARGET_CC:-clang}" cargo check --locked -p datum-connect -p datum-connect-ffi --target {{.ITEM}}
 
   build:ios:
     desc: Build the C library for iOS
