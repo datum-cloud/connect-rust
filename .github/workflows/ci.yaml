@@ -65,6 +65,9 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           task test:privileged
 
+      - name: Install the musl C toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Cross-check (musl)
         run: task build:cross
 
