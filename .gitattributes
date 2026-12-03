@@ -1,0 +1,4 @@
+# Fuzz seeds are raw protocol bytes. Some look like text, so Git would
+# rewrite their line endings on a Windows checkout and the check that the
+# committed seeds match fuzzing::tests::seeds would fail.
+/fuzz/seeds/** binary
