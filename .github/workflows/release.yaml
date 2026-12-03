@@ -34,7 +34,7 @@ permissions:
 
 env:
   # renovate: datasource=github-releases depName=go-task/task
-  TASK_VERSION: '3.53.1'
+  TASK_VERSION: '3.55.0'
   CARGO_TERM_COLOR: always
   TAG: ${{ github.event.release.tag_name || inputs.tag || 'preview' }}
   # The newest glibc a Linux archive may need: that of the Ubuntu 22.04

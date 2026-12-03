@@ -18,7 +18,7 @@ concurrency:
 
 env:
   # renovate: datasource=github-releases depName=go-task/task
-  TASK_VERSION: '3.53.1'
+  TASK_VERSION: '3.55.0'
   CARGO_TERM_COLOR: always
 
 # Versions live in one place each, and the jobs read them from there:
