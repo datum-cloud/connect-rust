@@ -28,6 +28,10 @@ tarpaulin-report.*
 mutants.out/
 mutants.out.old/
 
+# Conformance report and the cargo test output it was built from
+/conformance-report.md
+/conformance.out
+
 # Fuzzing state. The seed inputs in fuzz/seeds/<target>/ are committed;
 # the corpus the fuzzer grows from them is local.
 /fuzz/corpus
