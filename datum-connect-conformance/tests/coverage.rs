@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! The coverage gate: every contract scenario in `scenarios.txt` has a test
+//! The coverage gate: every scenario of the vendored contract has a test
 //! that runs, named after its ID, and no test names an ID the contract
 //! doesn't have. A scenario whose test is ignored counts as covered only if
 //! it is listed in [`BLOCKED`], and is then reported as blocked, never as
@@ -13,29 +13,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Scenarios that can't run against any provider yet. Each has an ignored
-/// test whose reason says what it waits for.
-///
-/// CORE-12: the contract doesn't define how a provider signals a replaced
-/// session (contract open question 1).
-const BLOCKED: &[&str] = &["CORE-12"];
+use datum_connect_conformance::contract::{self, BLOCKED, scenario_id};
 
 /// How many of a scenario's tests run, and how many are ignored.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Tests {
     run: usize,
     ignored: usize,
-}
-
-/// The scenario ID a function name starts with, such as `CORE-07` for
-/// `core_07_refused_credential`.
-fn scenario_id(name: &str) -> Option<String> {
-    let mut parts = name.splitn(3, '_');
-    let (area, num) = (parts.next()?, parts.next()?);
-    (["core", "cred", "masque", "dev"].contains(&area)
-        && num.len() == 2
-        && num.chars().all(|c| c.is_ascii_digit()))
-    .then(|| format!("{}-{num}", area.to_uppercase()))
 }
 
 /// Finds the functions in `text` named after a scenario, and whether each
@@ -104,12 +88,22 @@ fn scenario_tests() -> (BTreeMap<String, Tests>, Vec<String>) {
 }
 
 fn scenarios() -> BTreeSet<String> {
-    include_str!("../scenarios.txt")
+    contract::scenarios().into_iter().map(|s| s.id).collect()
+}
+
+#[test]
+fn vendored_contract_is_the_version_the_sdk_meets() {
+    let want = format!("contract version {}.", datum_connect::CONTRACT_VERSION);
+    let status = contract::TEXT
         .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_owned)
-        .collect()
+        .find(|l| l.starts_with("**Status:**"))
+        .unwrap();
+    assert!(
+        status.ends_with(&want),
+        "contract.md says {status:?}, but datum-connect meets {want:?}"
+    );
+    let all = contract::scenarios();
+    assert_eq!(all.len(), scenarios().len(), "a scenario ID appears twice");
 }
 
 #[test]
@@ -121,7 +115,7 @@ fn every_scenario_has_a_test_that_runs() {
         not_tests.is_empty(),
         "named after a scenario but not a test: {not_tests:?}"
     );
-    let blocked: BTreeSet<String> = BLOCKED.iter().map(|s| (*s).to_owned()).collect();
+    let blocked: BTreeSet<String> = BLOCKED.iter().map(|(id, _)| (*id).to_owned()).collect();
     let stray: Vec<_> = blocked.difference(&wanted).collect();
     assert!(stray.is_empty(), "BLOCKED lists unknown IDs: {stray:?}");
 
@@ -156,7 +150,7 @@ fn every_scenario_has_a_test_that_runs() {
         "BLOCKED scenarios that have a running test, or no ignored one: {unblocked:?}"
     );
     println!(
-        "scenarios: {} covered by tests that run, {} blocked and not run: {BLOCKED:?}",
+        "scenarios: {} covered by tests that run, {} blocked and not run: {blocked:?}",
         wanted.len() - blocked.len(),
         blocked.len()
     );

@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The Datum Connect SDK contract's conformance suite: a controllable test
-//! provider, and helpers the scenarios share.
+//! provider, helpers the scenarios share, and the pinned contract they
+//! come from.
 
+pub mod contract;
 pub mod provider;
 
 pub use provider::{H3Mode, ProviderOptions, RequestLog, RequestRecord, TestProvider};

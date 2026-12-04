@@ -190,6 +190,36 @@ tasks:
       - cargo test --locked -p datum-connect-ffi --all-features --lib --no-run
       - unshare -rn cargo test --locked --offline -p datum-connect-ffi --all-features --lib privileged -- --ignored
 
+  conformance:
+    desc: >-
+      Run the conformance suite and report each SDK contract scenario with
+      its tests' results, in conformance-report.md. Fails when any test
+      fails or a scenario that isn't blocked has no test that passed
+    # The report's exit status, not tee's.
+    set: [pipefail]
+    vars:
+      REVISION:
+        sh: git rev-parse --short=12 HEAD 2>/dev/null || true
+    cmds:
+      # Build the report first, so it runs even when a test doesn't build.
+      - cargo build --locked -q -p datum-connect-conformance --bin conformance-report
+      # Write cargo's output to a file rather than piping it, so the report
+      # still runs, and says what failed, when cargo test fails. The report
+      # gets cargo's exit status too, and fails when it isn't 0, so output
+      # cut short by an interrupted run can't pass.
+      # The report reads plain text: no colors, whatever the terminal.
+      - |
+        status=0
+        cargo test --color never --locked -p datum-connect-conformance --all-features --no-fail-fast -- --color never > conformance.out 2>&1 || status=$?
+        "{{.TARGET_DIR}}/conformance-report" --revision "{{.REVISION}}" --cargo-status "$status" < conformance.out | tee conformance-report.md
+
+  conformance:contract:
+    desc: >-
+      Check that datum-connect-conformance/contract.md is the SDK contract
+      at the revision the suite pins
+    cmds:
+      - curl -fsSL "$(cargo run --locked -q -p datum-connect-conformance --bin conformance-report -- --contract-url)" | cmp - datum-connect-conformance/contract.md
+
   ##
   ## Examples
   ##

@@ -1,0 +1,61 @@
+name: Conformance
+
+# Checks connect-rust against the Datum Connect SDK contract's conformance
+# scenarios: every scenario has a test named after its ID in
+# datum-connect-conformance, and this workflow runs them and reports each
+# scenario's result in the run's summary.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # renovate: datasource=github-releases depName=go-task/task
+  TASK_VERSION: '3.55.0'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  conformance:
+    name: Contract scenarios
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The coverage gate checks the tests against the vendored copy of the
+      # contract; this checks that the copy is the pinned revision.
+      - name: Check the vendored contract
+        run: task conformance:contract
+
+      # Runs the suite and writes the per-scenario report to the run's
+      # summary. Fails when any test fails, or a scenario that isn't
+      # blocked has no test that ran and passed.
+      - name: Run the conformance scenarios
+        run: task conformance
+
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance
+          path: |
+            conformance-report.md
+            conformance.out
+          if-no-files-found: ignore
+          retention-days: 30
