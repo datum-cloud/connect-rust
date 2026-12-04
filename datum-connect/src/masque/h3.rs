@@ -21,7 +21,10 @@ use super::DialError;
 use super::capsule::{get_varint, put_varint, split_context, varint_len};
 use super::config::Resolved;
 use super::request;
-use super::session::{self, AbortOnDrop, Assignment, ChunkSource, EndSignal, Session, SessionIo};
+use super::session::{
+    self, AbortOnDrop, Assignment, ChunkSource, EndSignal, SendOutcome, SendPermit, Session,
+    SessionIo,
+};
 use super::tls;
 use crate::credential::{BearerToken, BoxFuture};
 use crate::error::Error;
@@ -263,15 +266,21 @@ impl SessionIo for H3Io {
             .map_or(0, |m| m.saturating_sub(overhead))
     }
 
-    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), Error>> {
+    fn send<'a>(
+        &'a self,
+        packet: Bytes,
+        permit: SendPermit<'a>,
+    ) -> BoxFuture<'a, Result<SendOutcome, Error>> {
         Box::pin(async move {
             let mut b = BytesMut::with_capacity(packet.len() + 9);
             put_varint(&mut b, self.quarter);
             b.extend_from_slice(&[0]); // context ID 0
             b.extend_from_slice(&packet);
-            self.conn
-                .send_datagram(b.freeze())
-                .map_err(|e| Error::transient("masque: HTTP/3 datagram").with_source(e))
+            permit.commit(|| {
+                self.conn
+                    .send_datagram(b.freeze())
+                    .map_err(|e| Error::transient("masque: HTTP/3 datagram").with_source(e))
+            })
         })
     }
 

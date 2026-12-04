@@ -38,10 +38,50 @@ impl Assignment {
 pub(crate) trait SessionIo: Send + Sync {
     /// The largest IP packet the path carries.
     fn max_packet(&self) -> usize;
-    /// Sends one IP packet that passed the packet rules.
-    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), Error>>;
+    /// Sends one packet that passed the packet rules. Use the permit when
+    /// handing the packet to the transport, after any flow-control wait.
+    fn send<'a>(
+        &'a self,
+        packet: Bytes,
+        permit: SendPermit<'a>,
+    ) -> BoxFuture<'a, Result<SendOutcome, Error>>;
     /// Receives the next IP packet on context ID 0.
     fn recv(&self) -> BoxFuture<'_, Result<Bytes, Error>>;
+}
+
+/// Whether the transport accepted a packet under the current policy.
+pub(crate) enum SendOutcome {
+    Sent,
+    AssignmentChanged,
+}
+
+/// The session state against which an outbound packet was checked.
+pub(crate) struct SendPermit<'a> {
+    assignment: watch::Receiver<Assignment>,
+    ended: &'a watch::Receiver<Option<Error>>,
+}
+
+impl SendPermit<'_> {
+    pub(crate) fn commit(
+        self,
+        send: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<SendOutcome, Error> {
+        // Hold both read locks through synchronous enqueue. Neither a route
+        // update nor a session end can land between this check and the send.
+        let assignment = self.assignment.borrow();
+        let ended = self.ended.borrow();
+        if let Some(e) = ended.as_ref() {
+            return Err(e.clone());
+        }
+        if assignment.has_changed()
+            || assignment.prefix.is_none()
+            || self.assignment.has_changed().is_err()
+        {
+            return Ok(SendOutcome::AssignmentChanged);
+        }
+        send()?;
+        Ok(SendOutcome::Sent)
+    }
 }
 
 /// Aborts a background task when dropped.
@@ -101,20 +141,27 @@ impl Session {
         }
     }
 
-    /// The current network. Always set once a session is open.
-    pub(crate) fn network(&self) -> Option<Network> {
-        self.assignment.borrow().network()
-    }
-
     pub(crate) fn max_packet(&self) -> usize {
         self.io.max_packet()
     }
 
-    pub(crate) async fn send(&self, packet: Bytes) -> Result<(), Error> {
+    pub(crate) async fn send(
+        &self,
+        packet: Bytes,
+        assignment: watch::Receiver<Assignment>,
+    ) -> Result<SendOutcome, Error> {
         if let Some(e) = self.ended.borrow().clone() {
             return Err(e);
         }
-        self.io.send(packet).await
+        self.io
+            .send(
+                packet,
+                SendPermit {
+                    assignment,
+                    ended: &self.ended,
+                },
+            )
+            .await
     }
 
     /// Receives the next packet, or why the session ended.
@@ -191,15 +238,13 @@ pub(crate) async fn read_capsules(
                     };
                     let prefix = assign::first_v6_prefix(&assigned);
                     let had = assignment.borrow().prefix.is_some();
+                    assignment.send_if_modified(|a| {
+                        let changed = a.prefix != prefix;
+                        a.prefix = prefix;
+                        changed
+                    });
                     if had && prefix.is_none() {
                         return Error::transient("masque: provider withdrew the IPv6 assignment");
-                    }
-                    if prefix.is_some() {
-                        assignment.send_if_modified(|a| {
-                            let changed = a.prefix != prefix;
-                            a.prefix = prefix;
-                            changed
-                        });
                     }
                 }
                 capsule::ROUTE_ADVERTISEMENT => {
@@ -335,7 +380,7 @@ mod tests {
     async fn withdrawn_v6_assignment_ends() {
         let mut v4 = vec![0u8, 4, 192, 0, 2, 1];
         v4.push(32);
-        let (err, _, _) = run(
+        let (err, a, _) = run(
             vec![
                 capsule(1, &assign_v6("2001:db8::".parse().unwrap(), 96)),
                 capsule(1, &v4),
@@ -344,6 +389,7 @@ mod tests {
         )
         .await;
         assert!(err.to_string().contains("withdrew"));
+        assert_eq!(a.prefix, None);
     }
 
     #[tokio::test]

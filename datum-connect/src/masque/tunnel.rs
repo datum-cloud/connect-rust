@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use super::config::{DEFAULT_H3_RETRY, MAX_H3_RETRY, Resolved, TransportMode};
 use super::packet::{self, Verdict};
-use super::session::Session;
+use super::session::{SendOutcome, Session};
 use super::{Config, DialError, h2, h3};
 use crate::client::{self, Reporter};
 use crate::credential::{BearerToken, BoxFuture};
@@ -176,11 +176,12 @@ impl Tunnel {
         reporter: Arc<Reporter>,
     ) -> Error {
         let mut cur = Live::start(first, fallback, &link, &reporter);
-        let Some(mut network) = cur.session.network() else {
+        let mut assignment = cur.session.assignment.clone();
+        let Some(mut network) = assignment.borrow_and_update().network() else {
             return Error::transient("masque: session has no network");
         };
         reporter.up(network.clone(), cur.path);
-        let mut assignment = cur.session.assignment.clone();
+        let mut assigned = true;
 
         let mut retry = move_back.then(|| {
             let selector = self.selector();
@@ -199,12 +200,13 @@ impl Tunnel {
         };
 
         loop {
+            let ready = assigned && assignment.has_changed().is_ok_and(|changed| !changed);
             tokio::select! {
                 // The device is read only when the last packet is dealt
                 // with and a session is there to take the next one. While
                 // the session has ended and a move is pending, a packet
                 // stays in the device, or held, until the move ends.
-                pkt = link.next(), if outgoing.busy.is_none() && pending.is_none() => {
+                pkt = link.next(), if ready && outgoing.busy.is_none() && pending.is_none() => {
                     let pkt = match pkt {
                         Ok(p) => p,
                         Err(e) => return device_error(e),
@@ -212,12 +214,15 @@ impl Tunnel {
                     match packet::outbound(&pkt, &network, cur.session.max_packet()) {
                         Verdict::Send(out) => {
                             let session = cur.session.clone();
+                            // This receiver's seen version belongs to `network`.
+                            let checked_assignment = assignment.clone();
                             let len = out.len();
                             outgoing.busy = Some(Busy {
                                 resend: Some(pkt),
                                 done: Box::pin(async move {
-                                    match session.send(out).await {
-                                        Ok(()) => Done::Sent(len),
+                                    match session.send(out, checked_assignment).await {
+                                        Ok(SendOutcome::Sent) => Done::Sent(len),
+                                        Ok(SendOutcome::AssignmentChanged) => Done::AssignmentChanged,
                                         Err(e) => Done::Unsent(e),
                                     }
                                 }),
@@ -245,6 +250,11 @@ impl Tunnel {
                     let resend = outgoing.busy.take().and_then(|b| b.resend);
                     match done {
                         Done::Sent(n) => reporter.sent(n),
+                        Done::AssignmentChanged => {
+                            if let Some(pkt) = resend {
+                                link.hold(pkt);
+                            }
+                        }
                         Done::Unsent(e) => {
                             if let Some(pkt) = resend {
                                 link.hold(pkt);
@@ -274,11 +284,16 @@ impl Tunnel {
                     }
                 }
 
-                r = assignment.changed() => {
+                r = assignment.changed(), if assigned => {
+                    outgoing.requeue();
                     if r.is_err() {
+                        assigned = false;
                         continue;
                     }
-                    let Some(nw) = assignment.borrow_and_update().network() else { continue };
+                    let Some(nw) = assignment.borrow_and_update().network() else {
+                        assigned = false;
+                        continue;
+                    };
                     if nw != network {
                         info!(network = %nw, "provider updated the network");
                         network = nw;
@@ -303,9 +318,11 @@ impl Tunnel {
                             outgoing.requeue();
                             cur = Live::start(s, false, &link, &reporter);
                             assignment = cur.session.assignment.clone();
-                            if let Some(nw) = cur.session.network() {
-                                network = nw;
-                            }
+                            let Some(nw) = assignment.borrow_and_update().network() else {
+                                return Error::transient("masque: session has no network");
+                            };
+                            network = nw;
+                            assigned = true;
                             pending = None;
                             info!("moved back to HTTP/3 without a reconnect");
                             reporter.up(network.clone(), cur.path);
@@ -415,6 +432,8 @@ impl Drop for Outbound {
 enum Done {
     /// Sent, with its size.
     Sent(usize),
+    /// The packet needs to be checked against the updated policy.
+    AssignmentChanged,
     /// Not sent: the session ended.
     Unsent(Error),
     /// A Packet Too Big was written to the device, or `None` when the
@@ -525,7 +544,7 @@ mod tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::{Notify, mpsc, watch};
+    use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
     use super::*;
     use crate::client::{Client, State};
@@ -533,7 +552,7 @@ mod tests {
     use crate::masque::capsule::parse_route_advertisement;
     use crate::masque::capsule::tests::range_v6;
     use crate::masque::packet::tests::ipv6;
-    use crate::masque::session::{Assignment, EndSignal, SessionIo};
+    use crate::masque::session::{Assignment, EndSignal, SendPermit, SessionIo};
 
     #[tokio::test(start_paused = true)]
     async fn selector_backs_off_and_resets() {
@@ -565,8 +584,8 @@ mod tests {
     struct FakeIo {
         sent: mpsc::UnboundedSender<Bytes>,
         inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Bytes>>,
-        /// A send never completes, as on HTTP/2 without flow-control window.
-        stall: bool,
+        window: Option<Arc<Semaphore>>,
+        send_waiting: Arc<Notify>,
     }
 
     impl SessionIo for FakeIo {
@@ -574,13 +593,20 @@ mod tests {
             1500
         }
 
-        fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), Error>> {
+        fn send<'a>(
+            &'a self,
+            packet: Bytes,
+            permit: SendPermit<'a>,
+        ) -> BoxFuture<'a, Result<SendOutcome, Error>> {
             Box::pin(async move {
-                if self.stall {
-                    std::future::pending::<()>().await;
+                if let Some(window) = &self.window {
+                    self.send_waiting.notify_one();
+                    window.acquire().await.unwrap().forget();
                 }
-                let _ = self.sent.send(packet);
-                Ok(())
+                permit.commit(|| {
+                    let _ = self.sent.send(packet);
+                    Ok(())
+                })
             })
         }
 
@@ -600,6 +626,8 @@ mod tests {
         sent: mpsc::UnboundedReceiver<Bytes>,
         inbound: mpsc::UnboundedSender<Bytes>,
         assignment: watch::Sender<Assignment>,
+        window: Option<Arc<Semaphore>>,
+        send_waiting: Arc<Notify>,
     }
 
     fn session(transport: Transport, stall: bool) -> (Session, Remote) {
@@ -615,10 +643,13 @@ mod tests {
         let (sent_tx, sent_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (end, ended) = EndSignal::new();
+        let window = stall.then(|| Arc::new(Semaphore::new(0)));
+        let send_waiting = Arc::new(Notify::new());
         let io = FakeIo {
             sent: sent_tx,
             inbound: tokio::sync::Mutex::new(in_rx),
-            stall,
+            window: window.clone(),
+            send_waiting: send_waiting.clone(),
         };
         let s = Session::new(transport, assign_rx, Box::new(io), ended, Vec::new());
         let remote = Remote {
@@ -626,6 +657,8 @@ mod tests {
             sent: sent_rx,
             inbound: in_tx,
             assignment: assign_tx,
+            window,
+            send_waiting,
         };
         (s, remote)
     }
@@ -782,14 +815,14 @@ mod tests {
         let (dev, tx, _rx) = Device::packets(4);
         let link = Arc::new(DeviceLink::new(dev));
         let (h2, remote) = session(Transport::H2, true);
-        let forward = tunnel.forward(h2, false, false, &no_dial, link.clone(), reporter);
+        let forward = tunnel.forward(h2, false, false, &no_dial, link, reporter);
         let moved: Ipv6Net = "2001:db8:5::/96".parse().unwrap();
         let script = async {
             tx.send(outbound_packet()).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            remote.send_waiting.notified().await;
             remote.assignment.send_modify(|a| a.prefix = Some(moved));
-            until(&client, "network update", |c| {
-                c.network().is_some_and(|n| n.prefix == moved)
+            until(&client, "network update and packet drop", |c| {
+                c.network().is_some_and(|n| n.prefix == moved) && c.stats().dropped == 1
             })
             .await;
             remote.end.end(Error::transient("provider closed"));
@@ -800,10 +833,53 @@ mod tests {
             .expect("the loop was stuck behind the send");
         assert!(err.to_string().contains("provider closed"), "{err}");
         assert!(ended_at.elapsed() < Duration::from_secs(1));
-        // The packet that was never sent is held for the next session.
-        let held = tokio::time::timeout(WAIT, link.next()).await.unwrap();
-        assert_eq!(held.unwrap(), outbound_packet());
         assert_eq!(client.stats().packets_out, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_update_discards_a_packet_waiting_for_flow_control() {
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h2, mut remote) = session(Transport::H2, true);
+        let forward = tunnel.forward(h2, false, false, &no_dial, link, reporter);
+        during(forward, async {
+            tx.send(outbound_packet()).await.unwrap();
+            remote.send_waiting.notified().await;
+            remote
+                .assignment
+                .send_modify(|a| a.ranges = Some(Vec::new()));
+            remote.window.as_ref().unwrap().add_permits(1);
+
+            until(&client, "route withdrawal and packet drop", |c| {
+                c.network().is_some_and(|n| n.routes.is_empty()) && c.stats().dropped == 1
+            })
+            .await;
+            assert!(remote.sent.try_recv().is_err());
+            assert_eq!(client.stats().packets_out, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn transport_checks_the_policy_before_enqueue() {
+        let (h2, mut remote) = session(Transport::H2, true);
+        let send = h2.send(outbound_packet(), h2.assignment.clone());
+        tokio::pin!(send);
+        tokio::select! {
+            _ = remote.send_waiting.notified() => {}
+            _ = &mut send => panic!("send should still be waiting for flow control"),
+        }
+        remote
+            .assignment
+            .send_modify(|a| a.ranges = Some(Vec::new()));
+        remote.window.as_ref().unwrap().add_permits(1);
+        assert!(matches!(
+            send.await.unwrap(),
+            SendOutcome::AssignmentChanged
+        ));
+        assert!(remote.sent.try_recv().is_err());
     }
 
     // A Packet Too Big that the application doesn't take must not stop
