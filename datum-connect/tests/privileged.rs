@@ -57,7 +57,27 @@ async fn tun_and_netconfig_apply_and_replace() {
     netconfig::apply(&name, &first).await.unwrap();
     assert_eq!(ip(&["-6", "route", "show", "dev", &name]), routes);
 
-    // A new network replaces the old address and drops the old route.
+    ip(&[
+        "-6",
+        "addr",
+        "add",
+        "2001:db8:3::1/128",
+        "dev",
+        &name,
+        "nodad",
+    ]);
+    ip(&[
+        "-6",
+        "route",
+        "add",
+        "2001:db8:50::/48",
+        "dev",
+        &name,
+        "proto",
+        "boot",
+    ]);
+
+    // Reconcile the SDK state on the same interface as the external state.
     let second = network(
         "2001:db8:2::/96",
         "2001:db8:2::1",
@@ -67,9 +87,11 @@ async fn tun_and_netconfig_apply_and_replace() {
     let addrs = ip(&["-6", "-o", "addr", "show", "dev", &name]);
     assert!(addrs.contains("2001:db8:2::1/128"), "{addrs}");
     assert!(!addrs.contains("2001:db8:1::1"), "{addrs}");
+    assert!(addrs.contains("2001:db8:3::1/128"), "{addrs}");
     let routes = ip(&["-6", "route", "show", "dev", &name]);
     assert!(routes.contains("2001:db8:40::/48"), "{routes}");
     assert!(!routes.contains("2001:db8:30::/48"), "{routes}");
+    assert!(routes.contains("2001:db8:50::/48"), "{routes}");
     assert!(routes.contains("src 2001:db8:2::1"), "{routes}");
 }
 
@@ -81,7 +103,7 @@ async fn tun_and_netconfig_apply_and_replace() {
 #[ignore = "needs CAP_NET_ADMIN: task test:privileged"]
 async fn netconfig_removes_stale_default_and_non_global_routes() {
     let (_dev, name) = Device::tun(Some("dctest1"), 1280).unwrap();
-    let boot = |name: &str| ip(&["-6", "route", "show", "dev", name, "proto", "boot"]);
+    let owned = |name: &str| ip(&["-6", "route", "show", "dev", name, "proto", "242"]);
 
     let wide = network(
         "2001:db8:1::/96",
@@ -89,7 +111,7 @@ async fn netconfig_removes_stale_default_and_non_global_routes() {
         &["::/0", "fe80::/10", "ff00::/8", "2001:db8:ff::/48"],
     );
     netconfig::apply(&name, &wide).await.unwrap();
-    let routes = boot(&name);
+    let routes = owned(&name);
     assert!(routes.contains("default"), "{routes}");
     assert!(routes.contains("fe80::/10"), "{routes}");
     assert!(routes.contains("ff00::/8"), "{routes}");
@@ -97,7 +119,7 @@ async fn netconfig_removes_stale_default_and_non_global_routes() {
 
     let narrow = network("2001:db8:1::/96", "2001:db8:1::1", &["2001:db8:ff::/48"]);
     netconfig::apply(&name, &narrow).await.unwrap();
-    let routes = boot(&name);
+    let routes = owned(&name);
     assert!(!routes.contains("default"), "{routes}");
     assert!(!routes.contains("fe80::/10"), "{routes}");
     assert!(!routes.contains("ff00::/8"), "{routes}");
@@ -105,7 +127,7 @@ async fn netconfig_removes_stale_default_and_non_global_routes() {
     // No routes at all removes the last one.
     let none = network("2001:db8:1::/96", "2001:db8:1::1", &[]);
     netconfig::apply(&name, &none).await.unwrap();
-    assert_eq!(boot(&name).trim(), "");
+    assert_eq!(owned(&name).trim(), "");
 }
 
 // Routes through another interface are never touched, its default route

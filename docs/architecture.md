@@ -394,10 +394,10 @@ Nothing reads the device while no tunnel is up, so packets wait in the kernel's 
 
 `netconfig::apply(interface, &Network)` (feature `netconfig`) uses rtnetlink on Linux. It enables IPv6 on the interface, sets the MTU, assigns the /128 address (no duplicate address detection), brings the link up and adds a link-scope route per network route with the address as source. On other platforms it returns `ErrorKind::Unsupported` before it changes anything, as the contract requires. The client never calls it.
 
-It keeps no state, so it is safe to call again after any event, or after a restart. Each call reads the interface and reconciles it:
+Netlink protocol 242 marks the addresses and routes the SDK manages, so a call can reconcile its configuration after a restart. Reserve that protocol for Datum Connect on interfaces the SDK configures. Each call reads the interface and reconciles it:
 
 - **Before any write**, it rejects a name that can't be an interface's with `InvalidConfig`: an empty one, one longer than 15 bytes, `.`, `..`, `all`, `default`, or one holding `/`, `:`, whitespace or a control character. `all` and `default` are the kernel's switches for every interface under `/proc/sys/net/ipv6/conf`, so they must never reach the IPv6 switch. An interface that doesn't exist fails at the lookup, also before any write.
-- **Removed**: the interface's other global IPv6 addresses, and every route through the interface of the kind `apply` adds (IPv6, unicast, protocol `boot`, main table) that the new network doesn't have. The destination doesn't matter: a default route left by an earlier network goes too.
+- **Removed**: stale marked IPv6 /128 addresses and marked unicast IPv6 routes in the main table on the selected interface, including a withdrawn default route. Untagged configuration, including entries from older SDK builds, is preserved. Address cleanup requires kernel support for the address protocol attribute.
 - **Added**: each wanted route that isn't there, or that is there with another source address (that one is removed first). A route is added beside any existing route to the same destination, never with `NLM_F_REPLACE`, because for IPv6 the kernel would then replace the first route with that destination and metric, whatever interface it is through. A route through another interface is never touched.
 - **Unchanged**: applying the same network again adds and removes no route.
 
