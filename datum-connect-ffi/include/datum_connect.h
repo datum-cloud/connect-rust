@@ -94,7 +94,7 @@ enum datum_connect_status
   DATUM_CONNECT_ERR_TRANSIENT = 10,
   // Not supported on this platform or build.
   DATUM_CONNECT_ERR_UNSUPPORTED = 11,
-  // The client is already running.
+  // The client or device has an active run, or the runtime has started.
   DATUM_CONNECT_ERR_ALREADY_RUNNING = 12,
   // A required pointer was NULL.
   DATUM_CONNECT_ERR_NULL = 100,
@@ -375,8 +375,12 @@ datum_connect_status datum_connect_client_new(const struct datum_connect_config 
 // Starts the client on `device` and returns at once. The run goes on
 // until `datum_connect_client_stop` or a terminal state;
 // `datum_connect_client_wait` gives its outcome. A client runs once at a
-// time: `DATUM_CONNECT_ERR_ALREADY_RUNNING` otherwise. Once a run has
-// ended, the client can be started again. The device must outlive the run.
+// time, and a device serves one run at a time.
+// A conflicting start returns `DATUM_CONNECT_ERR_ALREADY_RUNNING`. A
+// start from a callback while the client is closing returns
+// `DATUM_CONNECT_ERR_STOPPED`.
+// Once a run has ended, the client can be started again. The device must
+// outlive the run and should be dedicated to one VPC.
 datum_connect_status datum_connect_client_start(const struct datum_connect_client *client,
                                                 const struct datum_connect_device *device);
 
@@ -437,10 +441,11 @@ datum_connect_status datum_connect_client_events_missed(const struct datum_conne
 // in progress to return: once it has returned, the old callback is not
 // called again and its `user_data` may be freed.
 // `datum_connect_client_free` does the same. The exception is a call from
-// inside the event callback itself, which doesn't wait for the call it is
-// made from. Because it waits, a thread that the callback needs in order
-// to return must not make this call. Of calls made at the same time, the
-// last one wins.
+// inside the event callback itself, which may use its `user_data` until
+// it returns. The replacement begins delivering after that return.
+// Because this function waits, a thread that the callback needs in order
+// to return must not make this call. Concurrent calls publish changes one
+// at a time while delivery remains serialized.
 datum_connect_status datum_connect_client_set_event_callback(const struct datum_connect_client *client,
                                                              datum_connect_event_fn callback,
                                                              void *user_data);
@@ -580,8 +585,8 @@ datum_connect_status datum_connect_credential_request_reply(struct datum_connect
                                                             const char *token,
                                                             size_t len);
 
-// Answers `request` with a failure, which the client treats as the
-// source failing, and frees it.
+// Answers `request` with a generic credential-source failure and frees it.
+// `message` and `len` are reserved for ABI compatibility.
 datum_connect_status datum_connect_credential_request_fail(struct datum_connect_credential_request *request,
                                                            const char *message,
                                                            size_t len);

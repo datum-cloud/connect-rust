@@ -1485,6 +1485,68 @@ fn calls_that_wait_are_refused_in_a_callback() {
     unsafe { datum_connect_device_free(dev.ptr()) };
 }
 
+struct RestartDuringFree {
+    client: *mut datum_connect_client,
+    device: *mut datum_connect_device,
+    entered: mpsc::Sender<()>,
+    attempted: AtomicBool,
+    status: mpsc::Sender<datum_connect_status>,
+}
+
+unsafe extern "C" fn restart_after_stop(ud: *mut c_void, _: *const datum_connect_event) {
+    // SAFETY: the fixture retains the data and both handles until this call returns.
+    let fixture = unsafe { &*ud.cast::<RestartDuringFree>() };
+    if fixture.attempted.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = fixture.entered.send(());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut outcome = DATUM_CONNECT_OK;
+    // SAFETY: the live client is retained until callback quiescence.
+    while unsafe { datum_connect_client_wait(fixture.client, 0, &mut outcome) }
+        == DATUM_CONNECT_ERR_TIMEOUT
+    {
+        if Instant::now() >= deadline {
+            let _ = fixture.status.send(DATUM_CONNECT_ERR_TIMEOUT);
+            return;
+        }
+        std::thread::yield_now();
+    }
+    // SAFETY: both handles remain live for the current callback.
+    let result = unsafe { datum_connect_client_start(fixture.client, fixture.device) };
+    let _ = fixture.status.send(result);
+}
+
+#[test]
+fn event_callback_cannot_restart_a_client_being_freed() {
+    within(60, || {
+        let client = busy_client();
+        let device = packets(4);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+        let mut callback = Box::new(RestartDuringFree {
+            client,
+            device,
+            entered: entered_tx,
+            attempted: AtomicBool::new(false),
+            status: status_tx,
+        });
+        // SAFETY: the fixture keeps both handles and the callback data valid.
+        unsafe {
+            ok(datum_connect_client_set_event_callback(
+                client,
+                Some(restart_after_stop),
+                std::ptr::from_mut(callback.as_mut()).cast(),
+            ));
+            ok(datum_connect_client_start(client, device));
+            entered_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            ok(datum_connect_client_free(client));
+            datum_connect_device_free(device);
+        }
+        assert_eq!(status_rx.try_recv().unwrap(), DATUM_CONNECT_ERR_STOPPED);
+    });
+}
+
 struct ClearingCallback {
     client: AtomicPtr<datum_connect_client>,
     cleared: mpsc::Sender<datum_connect_status>,

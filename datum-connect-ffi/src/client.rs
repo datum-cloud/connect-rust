@@ -33,9 +33,14 @@ enum Run {
     Done(Result<(), Error>),
 }
 
+struct RunState {
+    outcome: Run,
+    closing: bool,
+}
+
 /// What the client's handle shares with the task that reports a run's end.
 struct Shared {
-    run: Mutex<Run>,
+    run: Mutex<RunState>,
     /// Whether a run is in progress. Everything that waits for the run to
     /// end waits on this, so no lock is held across a wait.
     active: watch::Sender<bool>,
@@ -43,7 +48,7 @@ struct Shared {
 
 impl Shared {
     fn running(&self) -> bool {
-        matches!(*lock(&self.run), Run::Running)
+        matches!(lock(&self.run).outcome, Run::Running)
     }
 
     /// Waits until no run is in progress.
@@ -282,7 +287,10 @@ pub unsafe extern "C" fn datum_connect_client_new(
         let c = Box::new(datum_connect_client {
             client,
             shared: Arc::new(Shared {
-                run: Mutex::new(Run::Idle),
+                run: Mutex::new(RunState {
+                    outcome: Run::Idle,
+                    closing: false,
+                }),
                 active: watch::Sender::new(false),
             }),
             pull,
@@ -298,7 +306,9 @@ pub unsafe extern "C" fn datum_connect_client_new(
 /// until `datum_connect_client_stop` or a terminal state;
 /// `datum_connect_client_wait` gives its outcome. A client runs once at a
 /// time, and a device serves one run at a time.
-/// A conflicting start returns `DATUM_CONNECT_ERR_ALREADY_RUNNING`.
+/// A conflicting start returns `DATUM_CONNECT_ERR_ALREADY_RUNNING`. A
+/// start from a callback while the client is closing returns
+/// `DATUM_CONNECT_ERR_STOPPED`.
 /// Once a run has ended, the client can be started again. The device must
 /// outlive the run and should be dedicated to one VPC.
 #[unsafe(no_mangle)]
@@ -313,14 +323,17 @@ pub unsafe extern "C" fn datum_connect_client_start(
         let d = unsafe { handle(device, "device") }?;
         let rt = runtime()?;
         let mut run = lock(&c.shared.run);
-        if matches!(*run, Run::Running) {
+        if run.closing {
+            return Err(stopped());
+        }
+        if matches!(run.outcome, Run::Running) {
             return Err(Fail::new(
                 DATUM_CONNECT_ERR_ALREADY_RUNNING,
                 "the client is already running",
             ));
         }
         let running = c.client.try_run(d.device.clone())?;
-        *run = Run::Running;
+        run.outcome = Run::Running;
         c.shared.active.send_replace(true);
         let shared = c.shared.clone();
         rt.spawn(async move {
@@ -332,7 +345,7 @@ pub unsafe extern "C" fn datum_connect_client_start(
                 ))
             });
             let mut run = lock(&shared.run);
-            *run = Run::Done(outcome);
+            run.outcome = Run::Done(outcome);
             shared.active.send_replace(false);
         });
         Ok(())
@@ -384,7 +397,7 @@ pub unsafe extern "C" fn datum_connect_client_wait(
             // No lock is held here: other calls on the client go on.
             block_on_timeout(timeout, c.shared.ended())?;
         }
-        let outcome = match &*lock(&c.shared.run) {
+        let outcome = match &lock(&c.shared.run).outcome {
             Run::Idle => {
                 return Err(Fail::new(
                     DATUM_CONNECT_ERR_NOT_RUNNING,
@@ -598,6 +611,8 @@ pub unsafe extern "C" fn datum_connect_client_free(
         refuse_in_callback()?;
         // SAFETY: the live handle remains shared until callbacks have returned.
         let c = unsafe { handle(client, "client") }?;
+        // An already delivering event callback can call start while we wait.
+        lock(&c.shared.run).closing = true;
         c.client.stop();
         if c.shared.running() {
             block_on(c.shared.ended())?;
