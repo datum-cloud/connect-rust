@@ -521,8 +521,8 @@ impl Client {
                 Some(t) => t,
                 None => match inner.credential.credential().await {
                     Ok(t) => t,
-                    Err(e) => {
-                        self.down(source_error(e), &mut wait).await;
+                    Err(_) => {
+                        self.down(source_failure(), &mut wait).await;
                         continue;
                     }
                 },
@@ -570,8 +570,8 @@ impl Client {
                 }
                 let next = match inner.credential.credential().await {
                     Ok(t) => t,
-                    Err(e) => {
-                        self.down(source_error(e), &mut wait).await;
+                    Err(_) => {
+                        self.down(source_failure(), &mut wait).await;
                         continue;
                     }
                 };
@@ -635,9 +635,9 @@ fn validate_backoff(b: &Backoff) -> Result<(), Error> {
     Ok(())
 }
 
-fn source_error(e: Error) -> Error {
-    // Whatever kind a source returns, a source failure is transient.
-    Error::new(ErrorKind::Transient, format!("credential source: {e}"))
+fn source_failure() -> Error {
+    // Source errors may carry credentials in their messages or causes.
+    Error::transient("credential source failed")
 }
 
 enum Ended {

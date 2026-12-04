@@ -84,6 +84,7 @@ impl fmt::Display for BearerToken {
 /// failure: the client retries it with backoff.
 pub trait CredentialSource: Send + Sync {
     /// Returns the credential to use for the next attempt.
+    /// The client reports errors as a generic transient failure.
     fn credential(&self) -> BoxFuture<'_, Result<BearerToken, Error>>;
 }
 
