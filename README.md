@@ -181,7 +181,7 @@ The fuzzer starts from the committed seeds in `fuzz/seeds/<target>/` and keeps w
 
 Tools: [rustup](https://rustup.rs), which installs the toolchain [`rust-toolchain.toml`](rust-toolchain.toml) pins, [Task](https://taskfile.dev), a C compiler (`CC`, default `gcc`), Python 3 and Node.js 22. `task tools` installs the rest: `cbindgen`, `cargo-deny`, `cargo-audit`, `cargo-about`, `cargo-fuzz` and `cargo-ndk`. The pinned toolchain is the one the repository builds and lints with; an application that uses the SDK needs only Rust 1.88 or later. CMake is needed only for the release workflow's test of the archives, in [`datum-connect-ffi/tests/archive`](datum-connect-ffi/tests/archive).
 
-A release tag is `v` and the crate version, such as `v0.1.0`; the release workflow refuses any other.
+Create a tag matching the crate version, such as `v0.1.0`, on a commit from `main`. Create a draft release for that tag and run the Release workflow at the tag (for example, `gh workflow run release.yaml --ref v0.1.0 -f tag=v0.1.0`). Publish the draft after the archives, checksums and attestations are ready.
 
 ## License
 

@@ -1,6 +1,6 @@
 name: Release
 
-# Attaches the C library to a published release, so C, Python and Node.js
+# Attaches the C library to a draft release, so C, Python and Node.js
 # users don't need a Rust toolchain. Each archive holds the shared and
 # static libraries, the header, LICENSE and NOTICE. The release also gets
 # the archives' SHA-256 checksums and a build provenance attestation for
@@ -16,27 +16,30 @@ on:
       - '.github/workflows/release.yaml'
       - 'datum-connect/**'
       - 'datum-connect-ffi/**'
+      - 'third_party/hyperium-h3/**'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'Taskfile.yaml'
       - 'LICENSE'
       - 'NOTICE'
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to build and attach to
+        description: Existing tag for the draft release
+        type: string
         required: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+
 env:
   # renovate: datasource=github-releases depName=go-task/task
   TASK_VERSION: '3.55.0'
   CARGO_TERM_COLOR: always
-  TAG: ${{ github.event.release.tag_name || inputs.tag || 'preview' }}
+  TAG: ${{ inputs.tag || 'preview' }}
   # The newest glibc a Linux archive may need: that of the Ubuntu 22.04
   # runners it is built on. The README states this floor.
   GLIBC_FLOOR: '2.35'
@@ -46,10 +49,25 @@ jobs:
     name: Check the version and NOTICE
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
+          fetch-tags: ${{ github.event_name == 'workflow_dispatch' }}
+      - name: Bind the release tag to the workflow commit
+        id: source
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$TAG" == v* ]]
+            git check-ref-format "refs/tags/$TAG"
+            test "$commit" = "$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+            git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
       # An archive named for one version must not hold another.
@@ -100,11 +118,11 @@ jobs:
         shell: bash
     env:
       TARGET: ${{ matrix.target }}
-      NAME: libdatum_connect-${{ github.event.release.tag_name || inputs.tag || 'preview' }}-${{ matrix.target }}
+      NAME: libdatum_connect-${{ inputs.tag || 'preview' }}-${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+          ref: ${{ needs.verify.outputs.commit }}
       - name: Install the pinned Rust toolchain
         run: |
           rustup toolchain install --no-self-update
@@ -194,9 +212,9 @@ jobs:
           if-no-files-found: error
 
   upload:
-    if: github.event_name != 'pull_request'
-    name: Attest and attach to the release
-    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    name: Attest and attach to the draft release
+    needs: [verify, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # This job runs no code from the repository: it only signs and uploads
@@ -220,7 +238,15 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
-      - name: Upload
+      - name: Upload to the verified draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          BUILD_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" \
+            "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          commit=$(awk '$2 ~ /\^\{\}$/ { peeled=$1 } NR == 1 { initial=$1 }
+            END { print (peeled ? peeled : initial) }' <<< "$refs")
+          test "$commit" = "$BUILD_COMMIT"
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"

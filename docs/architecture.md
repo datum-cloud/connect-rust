@@ -605,13 +605,13 @@ Fuzzing runs as one CI job per target, so each target gets its whole time budget
 
 Every version is written down once: the toolchain the repository builds with in `rust-toolchain.toml`, the minimum Rust version as `rust-version` in `Cargo.toml` (`task msrv` and CI read it from there), and the nightly toolchain and the cargo tools in `Taskfile.yaml` (`task tools` installs them locally, and CI installs the same ones from `task tools:list`). Cargo's build, check, test and Clippy commands run with `--locked` in the tasks and the workflows, and the workflows pin each action to a commit. `cargo fuzz run` has no `--locked`, so `task fuzz` first runs `cargo check --locked` on the fuzz crate, which fails when `fuzz/Cargo.lock` is stale.
 
-The release workflow runs when a release is published, or by hand for a tag. It:
+The release workflow runs by hand for an existing tag and draft release. The tag must name the workflow commit and be reachable from `main`. Every target builds the commit verified by the first job. It:
 
 - refuses a tag that is not `v` and the crate version, and checks that `NOTICE` is current;
 - builds the Linux archives on Ubuntu 22.04, the oldest hosted runner, and fails if the shared library needs a glibc newer than 2.35, the floor the README states;
 - packs the shared and static libraries, the header, `LICENSE` and `NOTICE` per target, with the Linux shared library under its SONAME and `libdatum_connect.so` as a link to it;
 - unpacks each archive and builds a C program against it with CMake (`datum-connect-ffi/tests/archive`), once with the shared library and once with the static one, linking the static one with the system libraries rustc reports;
-- attaches the archives, their SHA-256 checksums (`libdatum_connect-<tag>-SHA256SUMS`) and a build provenance attestation for each archive.
+- checks that the tag still points to the build commit, attests the archives and attaches them and their SHA-256 checksums (`libdatum_connect-<tag>-SHA256SUMS`) to the draft. The maintainer publishes the draft once the assets are ready.
 
 On a pull request that touches the library or the workflow, it builds and tests the archives and publishes nothing.
 
