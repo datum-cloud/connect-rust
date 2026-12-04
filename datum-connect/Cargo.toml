@@ -10,8 +10,7 @@ readme.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# crates.io rejects git dependencies, and h3 is one until it releases
-# CONNECT-IP support.
+# This SDK uses the repository's HTTP/3 implementation and patches.
 publish = false
 
 [features]

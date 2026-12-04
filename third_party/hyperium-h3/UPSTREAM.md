@@ -1,0 +1,3 @@
+The packages here come from [hyperium/h3](https://github.com/hyperium/h3/tree/84856726b074ce7711b8c2c610bfdecf22a22e55) at revision `84856726b074ce7711b8c2c610bfdecf22a22e55`. Each package includes its MIT license. The root workspace uses the checked-in `h3` and `h3-quinn` packages, and the latter's optional datagram support and upstream tests can use the accompanying `h3-datagram`.
+
+Keep the packages at the same revision. The local patches bound buffered HTTP/3 frames and preserve header sensitivity in the outbound QPACK encoder. When moving the revision, preserve those behaviors and their tests.

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["datum-connect", "datum-connect-conformance", "datum-connect-ffi"]
+exclude = ["third_party/hyperium-h3/h3", "third_party/hyperium-h3/h3-quinn", "third_party/hyperium-h3/h3-datagram"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,19 +21,9 @@ categories = ["network-programming"]
 [workspace.dependencies]
 bytes = "1"
 h2 = "0.4"
-# h3 is pinned to a commit of its master branch until a release carries
-# Protocol::CONNECT_IP, which https://github.com/hyperium/h3/pull/273 added
-# after h3 0.0.8. Every crate must use the same commit, so the pin lives
-# only here.
-#
-# Renovate does not update a git `rev`, so nothing moves this pin on its
-# own. When https://github.com/hyperium/h3/releases lists an h3 release
-# newer than 0.0.8 (and the h3-quinn release that goes with it), replace
-# both lines with plain versions, and remove `allow-git` from deny.toml
-# and `publish = false` from the crates that have it for this reason.
-# Until then, move both revs together and by hand.
-h3 = { git = "https://github.com/hyperium/h3", rev = "84856726b074ce7711b8c2c610bfdecf22a22e55", version = "0.0.8" }
-h3-quinn = { git = "https://github.com/hyperium/h3", rev = "84856726b074ce7711b8c2c610bfdecf22a22e55", version = "0.0.10" }
+# The vendored revision and local patches are documented with the source.
+h3 = { path = "third_party/hyperium-h3/h3", version = "0.0.8" }
+h3-quinn = { path = "third_party/hyperium-h3/h3-quinn", version = "0.0.10" }
 http = "1"
 ipnet = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
