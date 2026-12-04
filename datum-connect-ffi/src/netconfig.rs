@@ -12,8 +12,8 @@ use crate::util::{Fail, guard, handle, str_in};
 
 /// Applies `network` to the interface named `ifname`: sets its MTU, assigns
 /// the address, brings it up and routes each of the network's routes
-/// through it, removing what an earlier network added that this one
-/// doesn't have. Calling it again with the same network changes nothing.
+/// through it. It removes stale addresses and routes marked with the SDK
+/// protocol (242) and preserves unmarked addresses and routes.
 /// The client never calls it. Needs `CAP_NET_ADMIN` on Linux; without it,
 /// `DATUM_CONNECT_ERR_DEVICE`. On other platforms, or a build without
 /// network configuration, `DATUM_CONNECT_ERR_UNSUPPORTED`, before changing

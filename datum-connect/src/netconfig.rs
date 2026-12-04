@@ -18,10 +18,10 @@ use crate::network::Network;
 /// sets the MTU, assigns the address as a /128, brings it up and routes
 /// each of the network's routes through it, with the address as source.
 ///
-/// It also removes what an earlier network added and this one doesn't
-/// have: other global IPv6 addresses on the interface, and every route
-/// through it that this function adds (IPv6, unicast, protocol `boot`, in
-/// the main table), whatever its destination, the default route included.
+/// It removes stale IPv6 addresses and routes marked with the SDK's
+/// netlink protocol (242). Untagged configuration belongs to its original
+/// owner. Address cleanup requires kernel support for the address protocol
+/// attribute.
 /// Routes through other interfaces are never touched: a route is added
 /// beside any other route to the same destination, never in its place, so
 /// which of the two the system uses is its own choice. Applying the same
@@ -79,7 +79,7 @@ mod imp {
     use rtnetlink::packet_route::AddressFamily;
     use rtnetlink::packet_route::RouteNetlinkMessage;
     use rtnetlink::packet_route::address::{
-        AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage, AddressScope,
+        AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage, AddressProtocol,
     };
     use rtnetlink::packet_route::route::{
         RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope,
@@ -91,6 +91,12 @@ mod imp {
 
     const ESRCH: i32 = 3;
     const EEXIST: i32 = 17;
+
+    // Use the same locally reserved protocol for addresses and routes.
+    // The kernel retains the marker across SDK restarts.
+    const ADDRESS_PROTOCOL: AddressProtocol = AddressProtocol::Other(242);
+    const ROUTE_PROTOCOL: RouteProtocol = RouteProtocol::Other(242);
+    static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// The flags a route is added with: create it, and nothing more.
     ///
@@ -117,6 +123,7 @@ mod imp {
     }
 
     pub(super) async fn apply(ifname: &str, nw: &Network) -> Result<(), Error> {
+        let _apply = APPLY_LOCK.lock().await;
         let (conn, handle, _) = rtnetlink::new_connection().map_err(|e| {
             Error::new(ErrorKind::Device, "netconfig: open a netlink socket").with_source(e)
         })?;
@@ -175,17 +182,25 @@ mod imp {
             .await
             .map_err(|e| fail("set the MTU", e))?;
 
-        let mut add = h
-            .address()
-            .add(index, IpAddr::V6(nw.address), 128)
-            .replace();
+        let mut add = h.address().add(index, IpAddr::V6(nw.address), 128);
         let msg = add.message_mut();
         msg.header.flags |= AddressHeaderFlags::Nodad;
         msg.attributes
             .push(AddressAttribute::Flags(AddressFlags::Nodad));
-        add.execute()
-            .await
-            .map_err(|e| fail(format_args!("assign {}", nw.address), e))?;
+        msg.attributes
+            .push(AddressAttribute::Protocol(ADDRESS_PROTOCOL));
+        if let Err(e) = add.execute().await {
+            // A matching address already managed by someone else is usable,
+            // but must keep its original protocol and flags.
+            if !is_errno(&e, EEXIST)
+                || !addresses(h, index)
+                    .await?
+                    .iter()
+                    .any(|a| address_on(a, index) == Some(nw.address))
+            {
+                return Err(fail(format_args!("assign {}", nw.address), e));
+            }
+        }
 
         h.link()
             .set(LinkUnspec::new_with_index(index).up().build())
@@ -221,7 +236,7 @@ mod imp {
                 .output_interface(index)
                 .pref_source(nw.address)
                 .scope(RouteScope::Link)
-                .protocol(RouteProtocol::Boot)
+                .protocol(ROUTE_PROTOCOL)
                 .build();
             match add_route(h, msg).await {
                 Ok(()) => {}
@@ -235,15 +250,7 @@ mod imp {
         let dsts: Vec<Ipv6Net> = installed.iter().map(|i| i.dst).collect();
         remove_routes(h, &ours, &stale_routes(&dsts, &nw.routes)).await?;
 
-        let addrs: Vec<AddressMessage> = h
-            .address()
-            .get()
-            .set_link_index_filter(index)
-            .execute()
-            .try_collect()
-            .await
-            .map_err(|e| fail("list addresses", e))?;
-        for a in addrs {
+        for a in addresses(h, index).await? {
             if let Some(ip) = stale_address(&a, index, nw.address)
                 && let Err(e) = h.address().del(a).execute().await
                 && !is_errno(&e, EADDRNOTAVAIL)
@@ -254,12 +261,14 @@ mod imp {
         Ok(())
     }
 
-    fn global_unicast(ip: Ipv6Addr) -> bool {
-        !(ip.is_unspecified()
-            || ip.is_loopback()
-            || ip.is_multicast()
-            || ip.is_unicast_link_local()
-            || ip.to_ipv4_mapped().is_some())
+    async fn addresses(h: &Handle, index: u32) -> Result<Vec<AddressMessage>, Error> {
+        h.address()
+            .get()
+            .set_link_index_filter(index)
+            .execute()
+            .try_collect()
+            .await
+            .map_err(|e| fail("list addresses", e))
     }
 
     /// Adds a route with [`ADD_FLAGS`], which rtnetlink's own request
@@ -330,14 +339,14 @@ mod imp {
     }
 
     /// A route that [`apply`] adds through the interface `index`: IPv6,
-    /// unicast, protocol `boot`, in the main table. Any destination
+    /// unicast, marked with the SDK protocol, in the main table. Any destination
     /// counts, global or not. The kernel leaves the destination out of a
     /// default route, so a missing one is `::`.
     pub(super) fn our_route(r: &RouteMessage, index: u32) -> Option<Installed> {
         let h = &r.header;
         if h.address_family != AddressFamily::Inet6
             || h.kind != RouteType::Unicast
-            || h.protocol != RouteProtocol::Boot
+            || h.protocol != ROUTE_PROTOCOL
         {
             return None;
         }
@@ -373,22 +382,23 @@ mod imp {
         stale
     }
 
-    /// A global IPv6 address on `index` other than `want`.
-    pub(super) fn stale_address(
-        a: &AddressMessage,
-        index: u32,
-        want: Ipv6Addr,
-    ) -> Option<Ipv6Addr> {
+    fn address_on(a: &AddressMessage, index: u32) -> Option<Ipv6Addr> {
         let h = &a.header;
-        if h.family != AddressFamily::Inet6 || h.index != index || h.scope != AddressScope::Universe
-        {
+        if h.family != AddressFamily::Inet6 || h.index != index || h.prefix_len != 128 {
             return None;
         }
-        let ip = a.attributes.iter().find_map(|attr| match attr {
+        a.attributes.iter().find_map(|attr| match attr {
             AddressAttribute::Address(IpAddr::V6(ip)) => Some(*ip),
             _ => None,
-        })?;
-        (global_unicast(ip) && ip != want).then_some(ip)
+        })
+    }
+
+    fn stale_address(a: &AddressMessage, index: u32, want: Ipv6Addr) -> Option<Ipv6Addr> {
+        let ip = address_on(a, index)?;
+        (ip != want
+            && a.attributes
+                .contains(&AddressAttribute::Protocol(ADDRESS_PROTOCOL)))
+        .then_some(ip)
     }
 
     #[cfg(test)]
@@ -410,10 +420,10 @@ mod imp {
         }
 
         #[test]
-        fn our_routes_are_boot_routes_through_the_interface() {
-            let boot = RouteProtocol::Boot;
+        fn our_routes_have_the_sdk_protocol_and_interface() {
+            let owned = ROUTE_PROTOCOL;
             assert_eq!(
-                our_route(&route("2001:db8:ff::", 48, 7, boot), 7),
+                our_route(&route("2001:db8:ff::", 48, 7, owned), 7),
                 Some(Installed {
                     dst: "2001:db8:ff::/48".parse().unwrap(),
                     src: None
@@ -423,29 +433,32 @@ mod imp {
                 .destination_prefix("2001:db8:ff::".parse().unwrap(), 48)
                 .output_interface(7)
                 .pref_source("2001:db8:1::1".parse().unwrap())
-                .protocol(boot)
+                .protocol(owned)
                 .build();
             assert_eq!(
                 our_route(&with_src, 7).unwrap().src,
                 Some("2001:db8:1::1".parse().unwrap())
             );
-            // Another interface, the kernel's own route, another table,
-            // another type.
-            assert_eq!(our_route(&route("2001:db8:30::", 48, 8, boot), 7), None);
+            // Other interfaces, protocols, routing tables and route types.
+            assert_eq!(
+                our_route(&route("2001:db8:30::", 48, 7, RouteProtocol::Boot), 7),
+                None
+            );
+            assert_eq!(our_route(&route("2001:db8:30::", 48, 8, owned), 7), None);
             assert_eq!(
                 our_route(&route("2001:db8:30::", 48, 7, RouteProtocol::Kernel), 7),
                 None
             );
-            let mut local = route("2001:db8:30::", 48, 7, boot);
+            let mut local = route("2001:db8:30::", 48, 7, owned);
             local.header.table = 255; // RT_TABLE_LOCAL
             assert_eq!(our_route(&local, 7), None);
-            let mut other = route("2001:db8:30::", 48, 7, boot);
+            let mut other = route("2001:db8:30::", 48, 7, owned);
             other.attributes.push(RouteAttribute::Table(1000));
             assert_eq!(our_route(&other, 7), None);
-            let mut blackhole = route("2001:db8:30::", 48, 7, boot);
+            let mut blackhole = route("2001:db8:30::", 48, 7, owned);
             blackhole.header.kind = RouteType::BlackHole;
             assert_eq!(our_route(&blackhole, 7), None);
-            let mut no_oif = route("2001:db8:30::", 48, 7, boot);
+            let mut no_oif = route("2001:db8:30::", 48, 7, owned);
             no_oif
                 .attributes
                 .retain(|a| !matches!(a, RouteAttribute::Oif(_)));
@@ -456,7 +469,7 @@ mod imp {
         // if the provider advertised them.
         #[test]
         fn our_routes_have_any_destination() {
-            let boot = RouteProtocol::Boot;
+            let owned = ROUTE_PROTOCOL;
             for (dst, len) in [
                 ("::", 1),
                 ("::", 96),
@@ -466,7 +479,7 @@ mod imp {
                 ("::1", 128),
             ] {
                 assert_eq!(
-                    our_route(&route(dst, len, 7, boot), 7).map(|i| i.dst),
+                    our_route(&route(dst, len, 7, owned), 7).map(|i| i.dst),
                     Some(Ipv6Net::new(dst.parse().unwrap(), len).unwrap()),
                     "{dst}/{len}"
                 );
@@ -476,7 +489,7 @@ mod imp {
         // The kernel's dump of a default route has no destination.
         #[test]
         fn default_route_without_destination_is_ours() {
-            let mut r = route("::", 0, 7, RouteProtocol::Boot);
+            let mut r = route("::", 0, 7, ROUTE_PROTOCOL);
             r.attributes
                 .retain(|a| !matches!(a, RouteAttribute::Destination(_)));
             assert_eq!(r.header.destination_prefix_length, 0);
@@ -606,36 +619,30 @@ mod imp {
             assert_eq!(stale_routes(&[], &[]), vec![]);
         }
 
-        fn address(ip: &str, index: u32, scope: AddressScope) -> AddressMessage {
+        fn address(ip: &str, index: u32) -> AddressMessage {
             let mut a = AddressMessage::default();
             a.header.family = AddressFamily::Inet6;
             a.header.index = index;
-            a.header.scope = scope;
+            a.header.prefix_len = 128;
             a.attributes
                 .push(AddressAttribute::Address(ip.parse().unwrap()));
             a
         }
 
         #[test]
-        fn stale_addresses_are_global_and_unwanted() {
-            let want: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
-            let u = AddressScope::Universe;
-            assert_eq!(
-                stale_address(&address("2001:db8:1::1", 7, u), 7, want),
-                None
-            );
-            assert_eq!(
-                stale_address(&address("2001:db8:2::1", 7, u), 7, want),
-                Some("2001:db8:2::1".parse().unwrap())
-            );
-            assert_eq!(
-                stale_address(&address("fe80::1", 7, AddressScope::Link), 7, want),
-                None
-            );
-            assert_eq!(
-                stale_address(&address("2001:db8:2::1", 8, u), 7, want),
-                None
-            );
+        fn stale_addresses_must_belong_to_the_sdk() {
+            let want = "2001:db8:1::1".parse().unwrap();
+            let stale = "2001:db8:2::1";
+            let mut a = address(stale, 7);
+            assert_eq!(stale_address(&a, 7, want), None);
+
+            a.attributes
+                .push(AddressAttribute::Protocol(ADDRESS_PROTOCOL));
+            assert_eq!(stale_address(&a, 7, want), Some(stale.parse().unwrap()));
+            assert_eq!(stale_address(&a, 7, stale.parse().unwrap()), None);
+            assert_eq!(stale_address(&a, 8, want), None);
+            a.header.prefix_len = 64;
+            assert_eq!(stale_address(&a, 7, want), None);
         }
     }
 }
