@@ -193,7 +193,9 @@ impl Iterator for HeaderIter {
                 self.last_header_name = Some(new);
             }
             if let (Some(ref n), v) = (&self.last_header_name, header_value) {
-                return Some((n.as_str(), v.as_bytes()).into());
+                let mut field = HeaderField::from((n.as_str(), v.as_bytes()));
+                field.never_index = v.is_sensitive();
+                return Some(field);
             }
         }
 
@@ -673,11 +675,13 @@ mod tests {
             vec![
                 HeaderField {
                     name: std::borrow::Cow::Borrowed(b"set-cookie"),
-                    value: std::borrow::Cow::Borrowed(b"foo=foo")
+                    value: std::borrow::Cow::Borrowed(b"foo=foo"),
+                    never_index: false,
                 },
                 HeaderField {
                     name: std::borrow::Cow::Borrowed(b"set-cookie"),
-                    value: std::borrow::Cow::Borrowed(b"bar=bar")
+                    value: std::borrow::Cow::Borrowed(b"bar=bar"),
+                    never_index: false,
                 }
             ]
         );
@@ -688,7 +692,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![HeaderField {
                 name: std::borrow::Cow::Borrowed(b"other-header"),
-                value: std::borrow::Cow::Borrowed(b"other-header-value")
+                value: std::borrow::Cow::Borrowed(b"other-header-value"),
+                never_index: false,
             },]
         );
     }

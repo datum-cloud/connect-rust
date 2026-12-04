@@ -114,6 +114,11 @@ impl Encoder {
         encoder: &mut W,
         field: &HeaderField,
     ) -> Result<Option<usize>, EncoderError> {
+        if field.never_index {
+            encode_literal(block, field)?;
+            return Ok(None);
+        }
+
         if let Some(index) = StaticTable::find(field) {
             Indexed::Static(index).encode(block);
             return Ok(None);
@@ -201,17 +206,25 @@ where
     for field in fields {
         let field = field.as_ref();
 
-        if let Some(index) = StaticTable::find(field) {
+        if let Some(index) = StaticTable::find(field).filter(|_| !field.never_index) {
             Indexed::Static(index).encode(block);
-        } else if let Some(index) = StaticTable::find_name(&field.name) {
-            LiteralWithNameRef::new_static(index, field.value.clone()).encode(block)?;
         } else {
-            Literal::new(field.name.clone(), field.value.clone()).encode(block)?;
+            encode_literal(block, field)?;
         }
 
         size += field.mem_size() as u64;
     }
     Ok(size)
+}
+
+fn encode_literal<W: BufMut>(block: &mut W, field: &HeaderField) -> Result<(), StringError> {
+    if let Some(index) = StaticTable::find_name(&field.name) {
+        LiteralWithNameRef::new_static(index, field.value.clone())
+            .encode_with_sensitivity(block, field.never_index)
+    } else {
+        Literal::new(field.name.clone(), field.value.clone())
+            .encode_with_sensitivity(block, field.never_index)
+    }
 }
 
 #[cfg(test)]

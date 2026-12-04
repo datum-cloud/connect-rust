@@ -88,7 +88,7 @@ where
                 Poll::Ready(false) => continue,
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(true) => {
-                    if self.stream.buf_mut().has_remaining() {
+                    if self.stream.buf_mut().has_remaining() || self.decoder.skip != 0 {
                         // Reached the end of receive stream, but there is still some data:
                         // The frame is incomplete.
                         return Poll::Ready(Err(FrameStreamError::UnexpectedEnd));
@@ -145,7 +145,7 @@ where
     }
 
     pub(crate) fn is_eos(&self) -> bool {
-        self.stream.is_eos() && !self.stream.buf().has_remaining()
+        self.stream.is_eos() && !self.stream.buf().has_remaining() && self.decoder.skip == 0
     }
 
     fn try_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, FrameStreamError>> {
@@ -215,6 +215,7 @@ where
 #[derive(Default)]
 pub struct FrameDecoder {
     expected: Option<usize>,
+    skip: u64,
 }
 
 impl FrameDecoder {
@@ -225,6 +226,11 @@ impl FrameDecoder {
         // Decode in a loop since we ignore unknown frames, and there may be
         // other frames already in our BufList.
         loop {
+            if self.skip != 0 {
+                let discard = self.skip.min(src.remaining() as u64);
+                src.advance(discard as usize);
+                self.skip -= discard;
+            }
             if !src.has_remaining() {
                 return Ok(None);
             }
@@ -242,7 +248,7 @@ impl FrameDecoder {
             };
 
             match decoded {
-                Err(frame::FrameError::UnknownFrame(_ty)) => {
+                Err(frame::FrameError::UnknownFrame(_ty, remaining)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
                     //# Frames of unknown types (Section 9), including reserved frames
                     //# (Section 7.2.8) MAY be sent on a request or push stream before,
@@ -255,6 +261,7 @@ impl FrameDecoder {
 
                     src.advance(pos);
                     self.expected = None;
+                    self.skip = remaining;
                     continue;
                 }
                 Err(frame::FrameError::Incomplete(min)) => {
@@ -290,6 +297,11 @@ impl FrameDecoder {
                         FrameProtocolError::InvalidFrameValue,
                     ));
                 }
+                Err(frame::FrameError::ExcessivePayload) => {
+                    return Err(FrameStreamError::Proto(
+                        FrameProtocolError::ExcessivePayload,
+                    ));
+                }
                 Err(frame::FrameError::Malformed) => {
                     return Err(FrameStreamError::Proto(FrameProtocolError::Malformed));
                 }
@@ -310,6 +322,7 @@ pub enum FrameStreamError {
 /// Protocol specific errors that can occur while decoding frames in a stream
 pub enum FrameProtocolError {
     Malformed,
+    ExcessivePayload,
     ForbiddenFrame(u64), // Known (http2) frames that should generate an error
     InvalidFrameValue,
     Settings(SettingsError),
@@ -397,6 +410,32 @@ mod tests {
             Ok(Some(Frame::Data(PayloadLen(4))))
         );
         assert_matches!(decoder.decode(&mut buf), Ok(None));
+    }
+
+    #[test]
+    fn unknown_payload_is_discarded_across_chunks() {
+        use crate::proto::varint::BufMutExt;
+
+        let mut prefix = BytesMut::new();
+        FrameType::RESERVED.encode(&mut prefix);
+        prefix.write_var(6);
+        prefix.extend_from_slice(b"ab");
+
+        let mut input = BufList::from(prefix.freeze());
+        let mut decoder = FrameDecoder::default();
+        assert_matches!(decoder.decode(&mut input), Ok(None));
+        assert_eq!(input.remaining(), 0);
+
+        input.push(Bytes::from_static(b"cd"));
+        assert_matches!(decoder.decode(&mut input), Ok(None));
+        assert_eq!(input.remaining(), 0);
+
+        let mut tail = BytesMut::from(&b"ef"[..]);
+        Frame::headers(&b"next"[..]).encode_with_payload(&mut tail);
+        input.push(tail.freeze());
+        assert_matches!(decoder.decode(&mut input), Ok(Some(Frame::Headers(value))) => {
+            assert_eq!(value, b"next"[..]);
+        });
     }
 
     // FrameStream

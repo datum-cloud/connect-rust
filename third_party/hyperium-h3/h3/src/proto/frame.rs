@@ -18,8 +18,9 @@ use super::{
 #[derive(Debug, PartialEq)]
 pub enum FrameError {
     Malformed,
-    UnsupportedFrame(u64), // Known frames that should generate an error
-    UnknownFrame(u64),     // Unknown frames that should be ignored
+    UnsupportedFrame(u64),  // Known frames that should generate an error
+    UnknownFrame(u64, u64), // Frame type and bytes left to skip
+    ExcessivePayload,
     InvalidFrameValue,
     Incomplete(usize),
     Settings(SettingsError),
@@ -34,7 +35,8 @@ impl fmt::Display for FrameError {
         match self {
             FrameError::Malformed => write!(f, "frame is malformed"),
             FrameError::UnsupportedFrame(c) => write!(f, "frame 0x{:x} is not allowed h3", c),
-            FrameError::UnknownFrame(c) => write!(f, "frame 0x{:x} ignored", c),
+            FrameError::UnknownFrame(c, _) => write!(f, "frame 0x{:x} ignored", c),
+            FrameError::ExcessivePayload => write!(f, "frame payload exceeds the receive limit"),
             FrameError::InvalidFrameValue => write!(f, "frame value is invalid"),
             FrameError::Incomplete(x) => write!(f, "internal error: frame incomplete {}", x),
             FrameError::Settings(x) => write!(f, "invalid settings: {}", x),
@@ -75,6 +77,9 @@ impl From<usize> for PayloadLen {
     }
 }
 
+// Only frames decoded as a whole are subject to the buffering limit.
+pub(crate) const MAX_BUFFERED_FRAME_PAYLOAD: u64 = 64 * 1024;
+
 impl Frame<PayloadLen> {
     pub const MAX_ENCODED_SIZE: usize = VarInt::MAX_SIZE * 7;
 
@@ -97,42 +102,50 @@ impl Frame<PayloadLen> {
             .get_var()
             .map_err(|_| FrameError::Incomplete(remaining + 1))?;
 
-        if ty == FrameType::DATA {
-            return Ok(Frame::Data((len as usize).into()));
+        match ty {
+            FrameType::DATA => {
+                let len: usize = len.try_into().map_err(|_| FrameError::ExcessivePayload)?;
+                return Ok(Frame::Data(PayloadLen(len)));
+            }
+            FrameType::HEADERS
+            | FrameType::SETTINGS
+            | FrameType::CANCEL_PUSH
+            | FrameType::PUSH_PROMISE
+            | FrameType::GOAWAY
+            | FrameType::MAX_PUSH_ID => {}
+            // RFC 9114 §7.2.8 forbids these HTTP/2 frame types.
+            FrameType::H2_PRIORITY
+            | FrameType::H2_PING
+            | FrameType::H2_WINDOW_UPDATE
+            | FrameType::H2_CONTINUATION => return Err(FrameError::UnsupportedFrame(ty.0)),
+            _ => {
+                let discard = len.min(buf.remaining() as u64);
+                buf.advance(discard as usize);
+                return Err(FrameError::UnknownFrame(ty.0, len - discard));
+            }
         }
 
-        if buf.remaining() < len as usize {
-            return Err(FrameError::Incomplete(2 + len as usize));
+        if len > MAX_BUFFERED_FRAME_PAYLOAD {
+            return Err(FrameError::ExcessivePayload);
         }
-
-        let mut payload = buf.take(len as usize);
+        let len = len as usize;
+        let header_len = remaining - buf.remaining();
+        if buf.remaining() < len {
+            return Err(FrameError::Incomplete(header_len + len));
+        }
+        let mut payload = buf.take(len);
 
         #[cfg(feature = "tracing")]
         trace!("frame ty: {:?}", ty);
 
         let frame = match ty {
-            FrameType::HEADERS => Ok(Frame::Headers(payload.copy_to_bytes(len as usize))),
+            FrameType::HEADERS => Ok(Frame::Headers(payload.copy_to_bytes(len))),
             FrameType::SETTINGS => Ok(Frame::Settings(Settings::decode(&mut payload)?)),
             FrameType::CANCEL_PUSH => Ok(Frame::CancelPush(payload.get_var()?.try_into()?)),
             FrameType::PUSH_PROMISE => Ok(Frame::PushPromise(PushPromise::decode(&mut payload)?)),
             FrameType::GOAWAY => Ok(Frame::Goaway(VarInt::decode(&mut payload)?)),
             FrameType::MAX_PUSH_ID => Ok(Frame::MaxPushId(payload.get_var()?.try_into()?)),
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
-            //# These frame
-            //# types MUST NOT be sent, and their receipt MUST be treated as a
-            //# connection error of type H3_FRAME_UNEXPECTED.
-            FrameType::H2_PRIORITY
-            | FrameType::H2_PING
-            | FrameType::H2_WINDOW_UPDATE
-            | FrameType::H2_CONTINUATION => Err(FrameError::UnsupportedFrame(ty.0)),
-            FrameType::WEBTRANSPORT_BI_STREAM | FrameType::DATA => unreachable!(),
-            _ => {
-                payload.advance(len as usize);
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
-                //# Endpoints MUST
-                //# NOT consider these frames to have any meaning upon receipt.
-                Err(FrameError::UnknownFrame(ty.0))
-            }
+            _ => unreachable!(),
         };
 
         if let Ok(_frame) = &frame {
@@ -631,7 +644,10 @@ mod tests {
     #[test]
     fn unknown_frame_type() {
         let mut buf = Cursor::new(&[22, 4, 0, 255, 128, 0, 3, 1, 2]);
-        assert_matches!(Frame::decode(&mut buf), Err(FrameError::UnknownFrame(22)));
+        assert_matches!(
+            Frame::decode(&mut buf),
+            Err(FrameError::UnknownFrame(22, 0))
+        );
         assert_matches!(Frame::decode(&mut buf), Ok(Frame::CancelPush(PushId(2))));
     }
 
@@ -792,6 +808,6 @@ mod tests {
         raw.extend(&[6, 0, 255, 128, 0, 250, 218]);
         let mut buf = Cursor::new(&raw);
         let decoded = Frame::decode(&mut buf);
-        assert_matches!(decoded, Err(FrameError::UnknownFrame(95)));
+        assert_matches!(decoded, Err(FrameError::UnknownFrame(95, 0)));
     }
 }

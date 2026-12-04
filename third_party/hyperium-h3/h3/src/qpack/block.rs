@@ -319,13 +319,23 @@ impl LiteralWithNameRef {
     }
 
     pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
+        self.encode_with_sensitivity(buf, false)
+    }
+
+    pub(crate) fn encode_with_sensitivity<W: BufMut>(
+        &self,
+        buf: &mut W,
+        never_index: bool,
+    ) -> Result<(), prefix_string::Error> {
+        // RFC 9204 §4.5.4 places N ahead of the static-table flag.
+        let flags = 0b0100 | (u8::from(never_index) << 1);
         match self {
             LiteralWithNameRef::Static { index, value } => {
-                prefix_int::encode(4, 0b0101, *index as u64, buf);
+                prefix_int::encode(4, flags | 1, *index as u64, buf);
                 prefix_string::encode(8, 0, value, buf)?;
             }
             LiteralWithNameRef::Dynamic { index, value } => {
-                prefix_int::encode(4, 0b0100, *index as u64, buf);
+                prefix_int::encode(4, flags, *index as u64, buf);
                 prefix_string::encode(8, 0, value, buf)?;
             }
         }
@@ -399,7 +409,16 @@ impl Literal {
     }
 
     pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
-        prefix_string::encode(4, 0b0010, &self.name, buf)?;
+        self.encode_with_sensitivity(buf, false)
+    }
+
+    pub(crate) fn encode_with_sensitivity<W: BufMut>(
+        &self,
+        buf: &mut W,
+        never_index: bool,
+    ) -> Result<(), prefix_string::Error> {
+        // The prefix-string encoder adds the Huffman flag after N.
+        prefix_string::encode(4, 0b0010 | u8::from(never_index), &self.name, buf)?;
         prefix_string::encode(8, 0, &self.value, buf)?;
         Ok(())
     }

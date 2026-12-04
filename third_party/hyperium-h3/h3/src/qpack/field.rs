@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    fmt::{Display, Formatter},
+    fmt::{self, Display, Formatter},
 };
 
 /**
@@ -9,10 +9,11 @@ use std::{
  */
 pub const ESTIMATED_OVERHEAD_BYTES: usize = 32;
 
-#[derive(Debug, PartialEq, Clone, Hash, Eq)]
+#[derive(PartialEq, Clone, Hash, Eq)]
 pub struct HeaderField {
     pub name: Cow<'static, [u8]>,
     pub value: Cow<'static, [u8]>,
+    pub(crate) never_index: bool,
 }
 
 impl HeaderField {
@@ -24,6 +25,7 @@ impl HeaderField {
         HeaderField {
             name: Cow::Owned(name.into()),
             value: Cow::Owned(value.into()),
+            never_index: false,
         }
     }
 
@@ -38,6 +40,15 @@ impl HeaderField {
         Self {
             name: self.name.clone(),
             value: Cow::Owned(value.into()),
+            never_index: self.never_index,
+        }
+    }
+
+    fn display_value(&self) -> &[u8] {
+        if self.never_index {
+            b"[redacted]"
+        } else {
+            &self.value
         }
     }
 
@@ -52,13 +63,22 @@ impl AsRef<HeaderField> for HeaderField {
     }
 }
 
+impl fmt::Debug for HeaderField {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeaderField")
+            .field("name", &String::from_utf8_lossy(&self.name))
+            .field("value", &String::from_utf8_lossy(self.display_value()))
+            .finish()
+    }
+}
+
 impl Display for HeaderField {
     fn fmt(&self, f: &mut Formatter) -> Result<(), std::fmt::Error> {
         write!(
             f,
             "\"{}\": \"{}\"",
             String::from_utf8_lossy(&self.name),
-            String::from_utf8_lossy(&self.value)
+            String::from_utf8_lossy(self.display_value())
         )?;
         Ok(())
     }
@@ -69,7 +89,7 @@ impl From<HeaderField> for String {
         format!(
             "{}\t{}",
             String::from_utf8_lossy(&field.name),
-            String::from_utf8_lossy(&field.value)
+            String::from_utf8_lossy(field.display_value())
         )
     }
 }
@@ -85,6 +105,7 @@ where
             // FIXME: could avoid allocation if HeaderField had a lifetime
             name: Cow::Owned(Vec::from(name.as_ref())),
             value: Cow::Owned(Vec::from(value.as_ref())),
+            never_index: false,
         }
     }
 }
@@ -105,6 +126,7 @@ mod tests {
         let field = HeaderField {
             name: Cow::Borrowed(b"Name"),
             value: Cow::Borrowed(b"Value"),
+            never_index: false,
         };
         assert_eq!(field.mem_size(), 4 + 5 + 32);
     }
@@ -114,12 +136,14 @@ mod tests {
         let field = HeaderField {
             name: Cow::Borrowed(b"Name"),
             value: Cow::Borrowed(b"Value"),
+            never_index: false,
         };
         assert_eq!(
             field.with_value("New value"),
             HeaderField {
                 name: Cow::Borrowed(b"Name"),
                 value: Cow::Borrowed(b"New value"),
+                never_index: false,
             }
         );
     }
