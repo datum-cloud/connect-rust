@@ -5,14 +5,18 @@
 //! Reads the output of `cargo test` (standard output and standard error
 //! together) on standard input, and reports each scenario of the pinned SDK
 //! contract with the results of the tests named after it. Exits 1 when any
-//! test or test binary failed, or a scenario that isn't blocked has no test
-//! that ran and passed, and 2 when it can't produce a report.
+//! test or test binary failed, `--cargo-status` isn't 0, or a scenario that
+//! isn't blocked has no test that ran and passed, and 2 when it can't produce
+//! a report.
 //!
 //! ```text
 //! cargo test -p datum-connect-conformance --no-fail-fast 2>&1 \
-//!   | conformance-report [--revision REV] [--summary FILE]
+//!   | conformance-report [--revision REV] [--cargo-status N] [--summary FILE]
 //! conformance-report --contract-url
 //! ```
+//!
+//! `--cargo-status` is the exit status of that `cargo test`, so a run that
+//! stopped early fails even when every test it reported passed.
 //!
 //! `--summary` defaults to `$GITHUB_STEP_SUMMARY`, so in GitHub Actions the
 //! report also lands in the run's summary.
@@ -179,7 +183,12 @@ fn rows<'a>(scenarios: &'a [Scenario], res: &'a Results) -> Vec<Row<'a>> {
         .collect()
 }
 
-fn report(scenarios: &[Scenario], res: &Results, revision: &str) -> (String, bool) {
+fn report(
+    scenarios: &[Scenario],
+    res: &Results,
+    revision: &str,
+    cargo_status: i32,
+) -> (String, bool) {
     let rows = rows(scenarios, res);
     let count = |v: Verdict| rows.iter().filter(|r| r.verdict == v).count();
     let (passing, blocked, failing) = (
@@ -188,7 +197,11 @@ fn report(scenarios: &[Scenario], res: &Results, revision: &str) -> (String, boo
         count(Verdict::Fail),
     );
     let failures = res.failures();
-    let ok = failing == 0 && failures == 0 && res.errors.is_empty() && res.binaries > 0;
+    let ok = failing == 0
+        && failures == 0
+        && res.errors.is_empty()
+        && res.binaries > 0
+        && cargo_status == 0;
 
     let mut b = String::from("## Datum Connect SDK conformance\n\n");
     b += &format!(
@@ -212,6 +225,11 @@ fn report(scenarios: &[Scenario], res: &Results, revision: &str) -> (String, boo
     );
     if res.binaries == 0 {
         b += "No test binary ran: the tests didn't build, or the input isn't `cargo test` output.\n\n";
+    }
+    if cargo_status != 0 {
+        b += &format!(
+            "`cargo test` exited with status {cargo_status}: the run failed or stopped early, so these results may be incomplete.\n\n"
+        );
     }
     if failures > 0 {
         b += &format!("{failures} tests failed in all, named after a scenario or not.\n\n");
@@ -274,6 +292,7 @@ fn report(scenarios: &[Scenario], res: &Results, revision: &str) -> (String, boo
 struct Args {
     contract_url: bool,
     revision: String,
+    cargo_status: i32,
     summary: Option<String>,
 }
 
@@ -281,6 +300,7 @@ fn args() -> Result<Args, String> {
     let mut a = Args {
         contract_url: false,
         revision: String::new(),
+        cargo_status: 0,
         summary: std::env::var("GITHUB_STEP_SUMMARY")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -290,6 +310,12 @@ fn args() -> Result<Args, String> {
         match arg.as_str() {
             "--contract-url" => a.contract_url = true,
             "--revision" => a.revision = it.next().ok_or("--revision needs a value")?,
+            "--cargo-status" => {
+                let v = it.next().ok_or("--cargo-status needs a value")?;
+                a.cargo_status = v
+                    .parse()
+                    .map_err(|_| format!("--cargo-status: {v:?} isn't an exit status"))?;
+            }
             "--summary" => a.summary = Some(it.next().ok_or("--summary needs a value")?),
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -307,7 +333,12 @@ fn run() -> Result<bool, String> {
     io::stdin()
         .read_to_string(&mut input)
         .map_err(|e| format!("reading standard input: {e}"))?;
-    let (text, ok) = report(&contract::scenarios(), &read(&input), &args.revision);
+    let (text, ok) = report(
+        &contract::scenarios(),
+        &read(&input),
+        &args.revision,
+        args.cargo_status,
+    );
     io::stdout()
         .write_all(text.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -386,7 +417,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     #[test]
     fn passing_run_conforms_with_blocked_scenario() {
-        let (text, ok) = report(&scenarios(), &read(PASSING), "abc123");
+        let (text, ok) = report(&scenarios(), &read(PASSING), "abc123", 0);
         assert!(ok, "{text}");
         assert!(text.contains("2 of 3 scenarios passing, 1 blocked, 0 failing"));
         assert!(text.contains("| CORE-12 | Blocked one | blocked: "));
@@ -418,7 +449,7 @@ error: test failed, to rerun pass `--test core`
         assert_eq!(res.failure_output.len(), 1);
         assert_eq!(res.failure_output[0].0, "core_01_missing_config_fails");
         assert_eq!(res.failure_output[0].1.len(), 2);
-        let (text, ok) = report(&scenarios(), &res, "");
+        let (text, ok) = report(&scenarios(), &res, "", 101);
         assert!(!ok);
         assert!(text.contains(
             "| CORE-01 | First | **FAIL** | `core_01_missing_config_fails` (**failed**) |"
@@ -430,12 +461,23 @@ error: test failed, to rerun pass `--test core`
     }
 
     #[test]
+    fn passing_output_with_failed_cargo_fails() {
+        // Every test cargo printed passed, but cargo itself exited nonzero,
+        // as when it's interrupted before the suite finishes.
+        let (text, ok) = report(&scenarios(), &read(PASSING), "", 130);
+        assert!(!ok, "{text}");
+        assert!(text.contains("**does not pass**"));
+        assert!(text.contains("`cargo test` exited with status 130"));
+        assert!(text.contains("| CORE-01 | First | pass |"));
+    }
+
+    #[test]
     fn ignored_test_of_unblocked_scenario_fails() {
         let input = PASSING.replace(
             "test dev_01_packets_reach_next_tunnel ... ok",
             "test dev_01_packets_reach_next_tunnel ... ignored",
         );
-        let (text, ok) = report(&scenarios(), &read(&input), "");
+        let (text, ok) = report(&scenarios(), &read(&input), "", 0);
         assert!(!ok);
         assert!(text.contains("| DEV-01 | Third | **FAIL** |"));
     }
@@ -444,18 +486,18 @@ error: test failed, to rerun pass `--test core`
     fn build_failure_or_empty_input_fails() {
         let input =
             "error[E0425]: cannot find value `x`\nerror: could not compile `datum-connect`\n";
-        let (text, ok) = report(&scenarios(), &read(input), "");
+        let (text, ok) = report(&scenarios(), &read(input), "", 101);
         assert!(!ok);
         assert!(text.contains("No test binary ran"));
         assert!(text.contains("could not compile"));
-        assert!(!report(&scenarios(), &read(""), "").1);
+        assert!(!report(&scenarios(), &read(""), "", 0).1);
     }
 
     #[test]
     fn escapes_pipes_in_scenario_text() {
         let mut s = scenarios();
         s[0].text = "a | b".to_owned();
-        let (text, _) = report(&s, &read(PASSING), "");
+        let (text, _) = report(&s, &read(PASSING), "", 0);
         assert!(text.contains("| CORE-01 | a \\| b | pass |"));
     }
 }
