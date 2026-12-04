@@ -32,6 +32,7 @@ use crate::network::Transport;
 
 /// The QUIC packet size a connection starts with.
 const INITIAL_MTU: u16 = 1350;
+const MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
 
 fn other(e: Error) -> DialError {
     DialError {
@@ -147,6 +148,7 @@ async fn dial_inner(cfg: &Resolved, token: &BearerToken) -> Result<Session, Dial
     .map_err(other)?;
 
     let (mut driver, mut send_req) = h3::client::builder()
+        .max_field_section_size(MAX_FIELD_SECTION_SIZE)
         .enable_extended_connect(true)
         .enable_datagram(true)
         .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
@@ -363,6 +365,58 @@ mod tests {
         assert_eq!(packet_in(datagram(5, 0, b"").slice(..1), 5), None);
         // A context ID cut short: 0x80 starts a four-byte varint.
         assert_eq!(packet_in(Bytes::from_static(&[5, 0x80, 0]), 5), None);
+    }
+
+    #[test]
+    fn http3_frame_caps_apply_before_buffering_a_payload() {
+        use h3::proto::frame::{Frame, FrameError, FrameType};
+
+        let oversized = 64 * 1024 + 1;
+        for frame_type in [FrameType::HEADERS, FrameType::SETTINGS] {
+            let mut header = BytesMut::new();
+            frame_type.encode(&mut header);
+            put_varint(&mut header, oversized);
+            let prefix = header.split_to(2).freeze();
+            let mut fragmented = prefix.chain(header.freeze());
+
+            assert!(matches!(
+                Frame::decode(&mut fragmented),
+                Err(FrameError::ExcessivePayload)
+            ));
+        }
+
+        let mut header = BytesMut::new();
+        FrameType::DATA.encode(&mut header);
+        put_varint(&mut header, oversized);
+        let frame = Frame::decode(&mut header.freeze()).unwrap();
+        assert!(matches!(frame, Frame::Data(len) if len.0 == oversized as usize));
+    }
+
+    #[test]
+    fn http3_authorization_survives_header_conversion_as_never_indexed() {
+        use h3::proto::headers::Header;
+
+        let config = super::super::Config::new("example.com", "default/vpc")
+            .resolve()
+            .unwrap();
+        let token = BearerToken::new("fixture").unwrap();
+        let (parts, ()) = request::build(&config, &token).unwrap().into_parts();
+        let headers =
+            Header::request(parts.method, parts.uri, parts.headers, parts.extensions).unwrap();
+        let authorization = headers
+            .into_iter()
+            .find(|field| field.name.as_ref() == b"authorization")
+            .unwrap();
+
+        let mut block = Vec::new();
+        h3::qpack::encode_stateless(&mut block, [authorization]).unwrap();
+
+        // An empty dynamic table uses a two-byte field section prefix.
+        // The field line starts with 01NT, with both N and T set.
+        assert_eq!(block[2] >> 4, 0b0111);
+        let decoded =
+            h3::qpack::decode_stateless(&mut block.as_slice(), MAX_FIELD_SECTION_SIZE).unwrap();
+        assert_eq!(decoded.fields[0].value.as_ref(), b"Bearer fixture");
     }
 
     fn addrs(n: u8) -> Vec<SocketAddr> {

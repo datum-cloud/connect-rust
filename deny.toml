@@ -37,6 +37,3 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# h3 is pinned to a commit until a release carries CONNECT-IP: see the
-# note on the pin in Cargo.toml. Remove this entry with the pin.
-allow-git = ["https://github.com/hyperium/h3"]

@@ -251,7 +251,6 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.8"
-source = "git+https://github.com/hyperium/h3?rev=84856726b074ce7711b8c2c610bfdecf22a22e55#84856726b074ce7711b8c2c610bfdecf22a22e55"
 dependencies = [
  "bytes",
  "fastrand",
@@ -264,7 +263,6 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.10"
-source = "git+https://github.com/hyperium/h3?rev=84856726b074ce7711b8c2c610bfdecf22a22e55#84856726b074ce7711b8c2c610bfdecf22a22e55"
 dependencies = [
  "bytes",
  "futures-util",
