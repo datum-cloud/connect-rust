@@ -181,8 +181,10 @@ pub unsafe extern "C" fn datum_connect_client_new(
 /// Starts the client on `device` and returns at once. The run goes on
 /// until `datum_connect_client_stop` or a terminal state;
 /// `datum_connect_client_wait` gives its outcome. A client runs once at a
-/// time: `DATUM_CONNECT_ERR_ALREADY_RUNNING` otherwise. Once a run has
-/// ended, the client can be started again. The device must outlive the run.
+/// time, and a device serves one run at a time.
+/// A conflicting start returns `DATUM_CONNECT_ERR_ALREADY_RUNNING`.
+/// Once a run has ended, the client can be started again. The device must
+/// outlive the run and should be dedicated to one VPC.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn datum_connect_client_start(
     client: *const datum_connect_client,
@@ -201,9 +203,7 @@ pub unsafe extern "C" fn datum_connect_client_start(
                 "the client is already running",
             ));
         }
-        // `run` claims the client now, not when the task first polls it,
-        // so a `datum_connect_client_stop` right after this call ends the run.
-        let running = c.client.run(d.device.clone());
+        let running = c.client.try_run(d.device.clone())?;
         *run = Run::Running;
         c.shared.active.send_replace(true);
         let shared = c.shared.clone();
@@ -215,7 +215,8 @@ pub unsafe extern "C" fn datum_connect_client_start(
                     format!("the run failed: {e}"),
                 ))
             });
-            *lock(&shared.run) = Run::Done(outcome);
+            let mut run = lock(&shared.run);
+            *run = Run::Done(outcome);
             shared.active.send_replace(false);
         });
         Ok(())

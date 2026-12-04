@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::credential::{BearerToken, BoxFuture, CredentialSource};
-use crate::device::{Device, DeviceLink};
+use crate::device::{Device, DeviceClaim, DeviceLink};
 use crate::error::{Error, ErrorKind};
 use crate::masque;
 use crate::network::{Network, Path, Stats};
@@ -445,7 +445,7 @@ impl Client {
     /// [`Client::stop`] ends the run even if the future has not been polled
     /// yet. Dropping the future, polled or not, ends the run.
     ///
-    /// One run at a time: a second concurrent call fails with
+    /// One run per client and per device: a conflicting call fails with
     /// [`ErrorKind::AlreadyRunning`]. The device stays open when the run
     /// ends.
     ///
@@ -454,11 +454,25 @@ impl Client {
     /// nothing more from the device and writes nothing more to it, and a
     /// [`Device::packets_with_callback`] callback is not called again.
     pub fn run(&self, device: Device) -> impl Future<Output = Result<(), Error>> + Send + use<> {
-        let claim = self.claim();
+        let run = self.try_run(device);
+        async move { run?.await }
+    }
+
+    /// Starts a run as [`Self::run`] does. If the client or device already
+    /// has an active run, returns [`ErrorKind::AlreadyRunning`] immediately.
+    pub fn try_run(
+        &self,
+        device: Device,
+    ) -> Result<impl Future<Output = Result<(), Error>> + Send + use<>, Error> {
+        let (client_claim, cancel) = self.claim()?;
+        let claims = RunClaims {
+            _device: device.claim()?,
+            _client: client_claim,
+        };
         let client = self.clone();
-        async move {
-            // Declared first so it is dropped last, after the tunnel.
-            let (_guard, cancel) = claim?;
+        Ok(async move {
+            // Drop both claims after the forwarding future has been dropped.
+            let _claims = claims;
             let link = Arc::new(DeviceLink::new(device));
             let result = tokio::select! {
                 biased;
@@ -471,7 +485,7 @@ impl Client {
                 info!("client stopped");
             }
             result
-        }
+        })
     }
 
     /// Marks the client running and installs the token `stop` cancels. The
@@ -629,6 +643,12 @@ fn source_error(e: Error) -> Error {
 enum Ended {
     NetworkChanged,
     Tunnel(Error),
+}
+
+// Release the device before another run can claim the client.
+struct RunClaims {
+    _device: DeviceClaim,
+    _client: RunGuard,
 }
 
 /// Ends a run: whatever way the run ends, the client is no longer running

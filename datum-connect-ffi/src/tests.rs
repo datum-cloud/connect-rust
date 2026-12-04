@@ -1090,6 +1090,35 @@ fn free_right_after_start_returns() {
 }
 
 #[test]
+fn a_device_rejects_a_second_client_until_the_first_stops() {
+    let dev = packets(4);
+    let first = client();
+    let second = client();
+    // SAFETY: live handles, all freed after both runs stop.
+    unsafe {
+        ok(datum_connect_client_start(first, dev));
+        assert_eq!(
+            datum_connect_client_start(second, dev),
+            DATUM_CONNECT_ERR_ALREADY_RUNNING
+        );
+        assert_eq!(
+            wait(second, 0),
+            (DATUM_CONNECT_ERR_NOT_RUNNING, DATUM_CONNECT_ERR_PANIC)
+        );
+
+        ok(datum_connect_client_stop(first));
+        assert_eq!(wait(first, 10_000), (DATUM_CONNECT_OK, DATUM_CONNECT_OK));
+        ok(datum_connect_client_start(second, dev));
+        ok(datum_connect_client_stop(second));
+        assert_eq!(wait(second, 10_000), (DATUM_CONNECT_OK, DATUM_CONNECT_OK));
+
+        ok(datum_connect_client_free(first));
+        ok(datum_connect_client_free(second));
+        datum_connect_device_free(dev);
+    }
+}
+
+#[test]
 fn a_client_restarts_after_a_stop() {
     let dev = Shared(packets(4));
     within(60, move || {

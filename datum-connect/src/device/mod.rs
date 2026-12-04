@@ -15,9 +15,12 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+
+use crate::error::{Error, ErrorKind};
 
 pub use packets::{PacketReceiver, PacketSender, TrySendError};
 
@@ -41,10 +44,12 @@ pub(crate) fn is_gone(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::BrokenPipe
 }
 
-/// The host side of a tunnel. Cloning it shares the same device.
+/// The host side of a tunnel. A device and its clones support one active
+/// client run. Use a separate device for each VPC to isolate queued packets.
 #[derive(Clone)]
 pub struct Device {
     io: Arc<dyn DeviceIo>,
+    claimed: Arc<AtomicBool>,
     kind: &'static str,
 }
 
@@ -58,8 +63,16 @@ impl Device {
     pub(crate) fn from_io(io: impl DeviceIo + 'static, kind: &'static str) -> Self {
         Self {
             io: Arc::new(io),
+            claimed: Arc::new(AtomicBool::new(false)),
             kind,
         }
+    }
+
+    pub(crate) fn claim(&self) -> Result<DeviceClaim, Error> {
+        self.claimed
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| Error::new(ErrorKind::AlreadyRunning, "device: already in use"))?;
+        Ok(DeviceClaim(self.claimed.clone()))
     }
 
     /// Returns a packet I/O device and the two ends the application uses:
@@ -82,6 +95,14 @@ impl Device {
 
     pub(crate) async fn write(&self, packet: &[u8]) -> io::Result<()> {
         self.io.write(packet).await
+    }
+}
+
+pub(crate) struct DeviceClaim(Arc<AtomicBool>);
+
+impl Drop for DeviceClaim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

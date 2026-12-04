@@ -463,6 +463,38 @@ async fn second_run_is_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn device_is_exclusive_until_its_run_ends() {
+    let (first, first_tunnel) = client(vec![Step::UpForever(H3)]);
+    let (second, second_tunnel) = client(vec![Step::UpForever(H3)]);
+    let (dev, _tx, _rx) = Device::packets(4);
+    let reserved = first.run(dev.clone());
+    let rejected = tokio::time::timeout(EVENT_WAIT, second.run(dev.clone())).await;
+    assert_eq!(
+        rejected.expect("second run waited").unwrap_err().kind(),
+        &ErrorKind::AlreadyRunning
+    );
+    assert_eq!(first_tunnel.attempts(), 0);
+    assert_eq!(second_tunnel.attempts(), 0);
+
+    drop(reserved);
+    let mut events = second.events();
+    let accepted = tokio::spawn(second.run(dev.clone()));
+    until_state(&mut events, State::Up).await;
+    assert_eq!(
+        first.run(dev.clone()).await.unwrap_err().kind(),
+        &ErrorKind::AlreadyRunning
+    );
+    second.stop();
+    accepted.await.unwrap().unwrap();
+
+    let mut events = first.events();
+    let reused = tokio::spawn(first.run(dev));
+    until_state(&mut events, State::Up).await;
+    first.stop();
+    reused.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn core_19_network_change_reconnects_at_once() {
     let (c, fake) = client(vec![Step::UpForever(H3), Step::UpForever(H3)]);
     let mut ev = c.events();

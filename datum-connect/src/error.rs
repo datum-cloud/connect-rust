@@ -37,7 +37,7 @@ pub enum ErrorKind {
     /// The configuration is incomplete or malformed. From a dial it ends
     /// the run, without a terminal state.
     InvalidConfig,
-    /// The client is already running.
+    /// The client or device already has an active run.
     AlreadyRunning,
     /// The device failed, or needs privileges the process lacks.
     Device,
