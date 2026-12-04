@@ -596,7 +596,9 @@ CORE-12 (`Replaced`) is the one blocked scenario. It can't run against any provi
 | Linux x86_64 musl                 | Cross-target Cargo check                                | Shared and static; built on Alpine 3.23  |
 | Linux aarch64 musl                | —                                                       | Shared and static; built on Alpine 3.23  |
 | macOS aarch64                     | Native tests and FFI smoke tests                        | Shared and static                        |
+| macOS x86_64                      | —                                                       | Shared and static                        |
 | Windows x86_64 MSVC               | Native Rust tests                                       | DLL, import library and static library   |
+| Windows aarch64 MSVC              | —                                                       | DLL, import library and static library   |
 | iOS aarch64 device and simulator  | Static library build                                    | —                                        |
 | Android aarch64, armv7 and x86_64 | NDK shared library build                                | —                                        |
 

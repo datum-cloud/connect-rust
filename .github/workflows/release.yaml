@@ -124,8 +124,16 @@ jobs:
             apk-tools: https://gitlab.alpinelinux.org/api/v4/projects/5/packages/generic/v2.14.10/aarch64/apk.static#!sha256!e471d35aa221d031abe9b6288aede12a8e9f1a398954e5a2e1d1bce1727b4ef4
           - target: aarch64-apple-darwin
             os: macos-latest
+          - target: x86_64-apple-darwin
+            # GitHub is retiring its Intel macOS runners. When this label
+            # goes, the target can cross-compile from the Apple Silicon
+            # runner, with the archive test run under Rosetta or dropped
+            # for this target.
+            os: macos-26-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     # The musl targets run their steps in the Alpine chroot, whose shell is
@@ -140,6 +148,11 @@ jobs:
       # rules out a shared library.
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=-crt-static
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=-crt-static
+      # On Windows on Arm, ring calls Windows through windows-sys 0.52, which
+      # links windows.0.52.0.lib, an import library that exists only in
+      # Cargo's registry, so a C program can't link the static library. With
+      # raw-dylib, rustc makes the imports itself.
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: --cfg windows_raw_dylib
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
