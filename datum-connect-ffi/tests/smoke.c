@@ -440,7 +440,7 @@ int main(int argc, char **argv) {
   if (why == DATUM_CONNECT_OK || http != 0) fail("event error %s http %u", datum_connect_status_name(why), http);
   char reason[256] = "";
   check(datum_connect_event_error_message(ev, reason, sizeof reason, &needed), "event_error_message");
-  if (!strstr(reason, "the keychain is locked") || needed != strlen(reason) + 1)
+  if (strcmp(reason, "credential source failed") != 0 || needed != strlen(reason) + 1)
     fail("event error message '%s'", reason);
   expect(datum_connect_event_error_message(ev, reason, 4, &needed), DATUM_CONNECT_ERR_BUFFER_TOO_SMALL,
          "a small reason buffer");

@@ -1090,6 +1090,35 @@ fn free_right_after_start_returns() {
 }
 
 #[test]
+fn a_device_rejects_a_second_client_until_the_first_stops() {
+    let dev = packets(4);
+    let first = client();
+    let second = client();
+    // SAFETY: live handles, all freed after both runs stop.
+    unsafe {
+        ok(datum_connect_client_start(first, dev));
+        assert_eq!(
+            datum_connect_client_start(second, dev),
+            DATUM_CONNECT_ERR_ALREADY_RUNNING
+        );
+        assert_eq!(
+            wait(second, 0),
+            (DATUM_CONNECT_ERR_NOT_RUNNING, DATUM_CONNECT_ERR_PANIC)
+        );
+
+        ok(datum_connect_client_stop(first));
+        assert_eq!(wait(first, 10_000), (DATUM_CONNECT_OK, DATUM_CONNECT_OK));
+        ok(datum_connect_client_start(second, dev));
+        ok(datum_connect_client_stop(second));
+        assert_eq!(wait(second, 10_000), (DATUM_CONNECT_OK, DATUM_CONNECT_OK));
+
+        ok(datum_connect_client_free(first));
+        ok(datum_connect_client_free(second));
+        datum_connect_device_free(dev);
+    }
+}
+
+#[test]
 fn a_client_restarts_after_a_stop() {
     let dev = Shared(packets(4));
     within(60, move || {
@@ -1210,8 +1239,10 @@ unsafe extern "C" fn refuse_credential(
         n.fetch_add(1, Ordering::Relaxed);
     }
     // SAFETY: the request the library passed, answered once.
-    let s =
-        unsafe { datum_connect_credential_request_fail(request, c"no token today".as_ptr(), 14) };
+    let detail = c"synthetic-credential-in-callback-error";
+    let s = unsafe {
+        datum_connect_credential_request_fail(request, detail.as_ptr(), detail.to_bytes().len())
+    };
     assert_eq!(s, DATUM_CONNECT_OK);
 }
 
@@ -1252,13 +1283,13 @@ fn a_failed_credential_request_and_missed_events() {
             assert_eq!(state, datum_connect_state::DATUM_CONNECT_STATE_DOWN);
             let mut http = 1u16;
             ok(datum_connect_event_error(ev, &mut status, &mut http));
-            assert_ne!(status, DATUM_CONNECT_OK);
+            assert_eq!(status, DATUM_CONNECT_ERR_TRANSIENT);
             assert_eq!(http, 0);
             let (s, _, buf) = string_out(256, |b, l, n| {
                 datum_connect_event_error_message(ev, b, l, n)
             });
             assert_eq!(s, DATUM_CONNECT_OK);
-            assert!(text(&buf).contains("no token today"), "{}", text(&buf));
+            assert_eq!(text(&buf), "credential source failed");
             datum_connect_event_free(ev);
 
             // Nobody reads while the client retries every few milliseconds:
@@ -1451,6 +1482,131 @@ fn calls_that_wait_are_refused_in_a_callback() {
         }
     });
     // SAFETY: no client uses the device now.
+    unsafe { datum_connect_device_free(dev.ptr()) };
+}
+
+struct RestartDuringFree {
+    client: *mut datum_connect_client,
+    device: *mut datum_connect_device,
+    entered: mpsc::Sender<()>,
+    attempted: AtomicBool,
+    status: mpsc::Sender<datum_connect_status>,
+}
+
+unsafe extern "C" fn restart_after_stop(ud: *mut c_void, _: *const datum_connect_event) {
+    // SAFETY: the fixture retains the data and both handles until this call returns.
+    let fixture = unsafe { &*ud.cast::<RestartDuringFree>() };
+    if fixture.attempted.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = fixture.entered.send(());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut outcome = DATUM_CONNECT_OK;
+    // SAFETY: the live client is retained until callback quiescence.
+    while unsafe { datum_connect_client_wait(fixture.client, 0, &mut outcome) }
+        == DATUM_CONNECT_ERR_TIMEOUT
+    {
+        if Instant::now() >= deadline {
+            let _ = fixture.status.send(DATUM_CONNECT_ERR_TIMEOUT);
+            return;
+        }
+        std::thread::yield_now();
+    }
+    // SAFETY: both handles remain live for the current callback.
+    let result = unsafe { datum_connect_client_start(fixture.client, fixture.device) };
+    let _ = fixture.status.send(result);
+}
+
+#[test]
+fn event_callback_cannot_restart_a_client_being_freed() {
+    within(60, || {
+        let client = busy_client();
+        let device = packets(4);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+        let mut callback = Box::new(RestartDuringFree {
+            client,
+            device,
+            entered: entered_tx,
+            attempted: AtomicBool::new(false),
+            status: status_tx,
+        });
+        // SAFETY: the fixture keeps both handles and the callback data valid.
+        unsafe {
+            ok(datum_connect_client_set_event_callback(
+                client,
+                Some(restart_after_stop),
+                std::ptr::from_mut(callback.as_mut()).cast(),
+            ));
+            ok(datum_connect_client_start(client, device));
+            entered_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            ok(datum_connect_client_free(client));
+            datum_connect_device_free(device);
+        }
+        assert_eq!(status_rx.try_recv().unwrap(), DATUM_CONNECT_ERR_STOPPED);
+    });
+}
+
+struct ClearingCallback {
+    client: AtomicPtr<datum_connect_client>,
+    cleared: mpsc::Sender<datum_connect_status>,
+    release: std::sync::Mutex<mpsc::Receiver<()>>,
+}
+
+unsafe extern "C" fn clear_and_wait(ud: *mut c_void, _: *const datum_connect_event) {
+    // SAFETY: the fixture keeps the callback data alive until the client is freed.
+    let callback = unsafe { &*ud.cast::<ClearingCallback>() };
+    let client = callback.client.load(Ordering::Relaxed);
+    // SAFETY: the fixture keeps the client live until this callback returns.
+    let result = unsafe { datum_connect_client_set_event_callback(client, None, null_mut()) };
+    let _ = callback.cleared.send(result);
+    let _ = util::lock(&callback.release).recv_timeout(Duration::from_secs(20));
+}
+
+#[test]
+fn concurrent_clear_waits_for_event_callback_that_cleared_itself() {
+    let dev = Shared(packets(4));
+    within(60, move || {
+        let client = Shared(busy_client());
+        let (cleared_tx, cleared_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let callback = Box::into_raw(Box::new(ClearingCallback {
+            client: AtomicPtr::new(client.ptr()),
+            cleared: cleared_tx,
+            release: std::sync::Mutex::new(release_rx),
+        }));
+        // SAFETY: the handles and callback data are kept alive through all calls.
+        unsafe {
+            ok(datum_connect_client_start(client.ptr(), dev.ptr()));
+            ok(datum_connect_client_set_event_callback(
+                client.ptr(),
+                Some(clear_and_wait),
+                callback.cast(),
+            ));
+        }
+        ok(cleared_rx.recv_timeout(Duration::from_secs(20)).unwrap());
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            // SAFETY: the fixture frees the client after joining this thread.
+            let result =
+                unsafe { datum_connect_client_set_event_callback(client.ptr(), None, null_mut()) };
+            finished_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let premature = finished_rx.recv_timeout(Duration::from_millis(100)).ok();
+        release_tx.send(()).unwrap();
+        thread.join().unwrap();
+        // SAFETY: the other caller has joined and the event callback may return.
+        ok(unsafe { datum_connect_client_free(client.ptr()) });
+        // SAFETY: client_free has drained the callback and this is the original allocation.
+        drop(unsafe { Box::from_raw(callback) });
+        assert_eq!(premature, None, "clear returned before the callback did");
+        ok(finished_rx.recv().unwrap());
+    });
+    // SAFETY: the client has been freed.
     unsafe { datum_connect_device_free(dev.ptr()) };
 }
 

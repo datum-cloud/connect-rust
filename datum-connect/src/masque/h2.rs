@@ -19,7 +19,10 @@ use super::DialError;
 use super::capsule::put_datagram_capsule;
 use super::config::Resolved;
 use super::request;
-use super::session::{self, AbortOnDrop, Assignment, ChunkSource, EndSignal, Session, SessionIo};
+use super::session::{
+    self, AbortOnDrop, Assignment, ChunkSource, EndSignal, SendOutcome, SendPermit, Session,
+    SessionIo,
+};
 use super::tls;
 use crate::credential::{BearerToken, BoxFuture};
 use crate::error::Error;
@@ -213,7 +216,11 @@ impl SessionIo for H2Io {
         MAX_PACKET
     }
 
-    fn send(&self, packet: Bytes) -> BoxFuture<'_, Result<(), Error>> {
+    fn send<'a>(
+        &'a self,
+        packet: Bytes,
+        permit: SendPermit<'a>,
+    ) -> BoxFuture<'a, Result<SendOutcome, Error>> {
         Box::pin(async move {
             let mut buf = BytesMut::with_capacity(packet.len() + 4);
             put_datagram_capsule(&mut buf, &packet);
@@ -235,8 +242,10 @@ impl SessionIo for H2Io {
             tokio::time::timeout(WRITE_TIMEOUT, wait)
                 .await
                 .map_err(|_| Error::transient("masque: HTTP/2 send timed out"))??;
-            s.send_data(buf.freeze(), false)
-                .map_err(|e| Error::transient("masque: HTTP/2 send").with_source(e))
+            permit.commit(|| {
+                s.send_data(buf.freeze(), false)
+                    .map_err(|e| Error::transient("masque: HTTP/2 send").with_source(e))
+            })
         })
     }
 

@@ -152,7 +152,7 @@ impl Client {
 ```
 
 - `Client` is `Clone + Send + Sync`. Clones share one client.
-- One `run` at a time. A second concurrent `run` returns `ErrorKind::AlreadyRunning` and does not affect the first.
+- One run per client and per device. A conflicting run returns `ErrorKind::AlreadyRunning`. `try_run` returns the admission error synchronously.
 - A run starts when `run` is called, not when its future is first polled. The call claims the client and installs the stop token, so `tokio::spawn(client.run(device))` followed at once by `stop()` ends that run. The future borrows nothing from the client.
 - Dropping the `run` future, polled or not, stops the client the same way `stop` does. A drop guard records `down` (unless the state is terminal), so the snapshot is right however the run ends.
 - A client may run again after a run ends, including after a terminal state. The terminal state stays until then (CORE-13).

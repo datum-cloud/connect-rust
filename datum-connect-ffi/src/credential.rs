@@ -207,8 +207,8 @@ pub unsafe extern "C" fn datum_connect_credential_request_reply(
     })
 }
 
-/// Answers `request` with a failure, which the client treats as the
-/// source failing, and frees it.
+/// Answers `request` with a generic credential-source failure and frees it.
+/// `message` and `len` are reserved for ABI compatibility.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn datum_connect_credential_request_fail(
     request: *mut datum_connect_credential_request,
@@ -221,11 +221,10 @@ pub unsafe extern "C" fn datum_connect_credential_request_fail(
         }
         // SAFETY: a request from the library, answered once.
         let req = unsafe { Box::from_raw(request) };
-        // SAFETY: string contract.
-        let m = unsafe { str_in(message, len, "message") }.unwrap_or("not UTF-8");
+        let _ = (message, len);
         let _ = req.tx.send(Err(Error::new(
             ErrorKind::Transient,
-            format!("credential callback: {m}"),
+            "credential callback failed",
         )));
         Ok(())
     })

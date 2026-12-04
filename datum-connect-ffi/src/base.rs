@@ -45,7 +45,7 @@ pub enum datum_connect_status {
     DATUM_CONNECT_ERR_TRANSIENT = 10,
     /// Not supported on this platform or build.
     DATUM_CONNECT_ERR_UNSUPPORTED = 11,
-    /// The client is already running.
+    /// The client or device has an active run, or the runtime has started.
     DATUM_CONNECT_ERR_ALREADY_RUNNING = 12,
     /// A required pointer was NULL.
     DATUM_CONNECT_ERR_NULL = 100,

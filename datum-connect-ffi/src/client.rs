@@ -6,12 +6,13 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sdk::{Client, Config, Error, ErrorKind, Event, Events};
-use tokio::sync::{oneshot, watch};
+use tokio::runtime::Runtime;
+use tokio::sync::{Notify, watch};
 
 use crate::base::datum_connect_status::{self, *};
 use crate::config::datum_connect_config;
@@ -32,9 +33,14 @@ enum Run {
     Done(Result<(), Error>),
 }
 
+struct RunState {
+    outcome: Run,
+    closing: bool,
+}
+
 /// What the client's handle shares with the task that reports a run's end.
 struct Shared {
-    run: Mutex<Run>,
+    run: Mutex<RunState>,
     /// Whether a run is in progress. Everything that waits for the run to
     /// end waits on this, so no lock is held across a wait.
     active: watch::Sender<bool>,
@@ -42,7 +48,7 @@ struct Shared {
 
 impl Shared {
     fn running(&self) -> bool {
-        matches!(*lock(&self.run), Run::Running)
+        matches!(lock(&self.run).outcome, Run::Running)
     }
 
     /// Waits until no run is in progress.
@@ -53,19 +59,134 @@ impl Shared {
     }
 }
 
-/// The thread that calls the application's event callback.
-struct Worker {
-    stop: oneshot::Sender<()>,
-    thread: JoinHandle<()>,
+struct EventCallback {
+    call: unsafe extern "C" fn(*mut c_void, *const datum_connect_event),
+    data: UserData,
 }
 
-impl Worker {
-    /// Stops the thread and waits for a callback in progress to return.
-    /// Called on the thread itself, from its callback, it doesn't wait.
-    fn stop(self) {
-        let _ = self.stop.send(());
-        if self.thread.thread().id() != std::thread::current().id() {
-            let _ = self.thread.join();
+struct Subscription {
+    callback: Arc<EventCallback>,
+    events: Events,
+}
+
+#[derive(Default)]
+struct CallbackState {
+    active: Option<Arc<EventCallback>>,
+    pending: Option<Subscription>,
+    delivering: Option<Arc<EventCallback>>,
+    worker: Option<JoinHandle<()>>,
+    closed: bool,
+}
+
+impl CallbackState {
+    fn is_active(&self, cb: &Arc<EventCallback>) -> bool {
+        self.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, cb))
+    }
+}
+
+#[derive(Default)]
+struct EventCallbacks {
+    state: Mutex<CallbackState>,
+    changed: Notify,
+    returned: Condvar,
+}
+
+impl EventCallbacks {
+    fn replace(self: &Arc<Self>, runtime: &'static Runtime, next: Option<Subscription>) -> R {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return Err(stopped());
+        }
+        if next.is_some() && state.worker.is_none() {
+            let registry = self.clone();
+            state.worker = Some(
+                std::thread::Builder::new()
+                    .name("datum-connect-events".into())
+                    .spawn(move || runtime.block_on(registry.deliver()))
+                    .map_err(|e| {
+                        Fail::new(
+                            DATUM_CONNECT_ERR_TRANSIENT,
+                            format!("start the event thread: {e}"),
+                        )
+                    })?,
+            );
+        }
+        let on_worker = state
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.thread().id() == std::thread::current().id());
+
+        // Publish the registration and its subscriber before the worker can deliver.
+        state.active = next.as_ref().map(|s| s.callback.clone());
+        state.pending = next;
+        self.changed.notify_one();
+
+        // Keep draining the in-flight call even if another setter already removed it.
+        if !on_worker && let Some(delivering) = state.delivering.clone() {
+            drop(
+                self.returned
+                    .wait_while(state, |s| {
+                        s.delivering
+                            .as_ref()
+                            .is_some_and(|cb| Arc::ptr_eq(cb, &delivering))
+                    })
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self) {
+        let mut subscription: Option<Subscription> = None;
+        loop {
+            {
+                let mut state = lock(&self.state);
+                if state.active.is_none() {
+                    state.worker.take();
+                    return;
+                }
+                if let Some(next) = state.pending.take() {
+                    subscription = Some(next);
+                }
+            }
+            let Subscription { callback, events } =
+                subscription.as_mut().expect("active subscriber");
+            let event = tokio::select! {
+                biased;
+                _ = self.changed.notified() => continue,
+                event = events.recv() => event,
+            };
+            let event = {
+                let mut state = lock(&self.state);
+                if !state.is_active(callback) {
+                    continue;
+                }
+                let Some(event) = event else {
+                    state.active = None;
+                    continue;
+                };
+                state.delivering = Some(callback.clone());
+                datum_connect_event { event }
+            };
+            // SAFETY: registration owns delivery until this call returns. A replacing
+            // or clearing caller on another thread waits for `delivering` below.
+            unsafe { (callback.call)(callback.data.ptr(), &event) };
+            lock(&self.state).delivering = None;
+            self.returned.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let worker = {
+            let mut state = lock(&self.state);
+            state.closed = true;
+            state.active = None;
+            state.pending = None;
+            self.changed.notify_one();
+            state.worker.take()
+        };
+        if let Some(worker) = worker {
+            let _ = worker.join();
         }
     }
 }
@@ -79,7 +200,7 @@ pub struct datum_connect_client {
     pull: tokio::sync::Mutex<Events>,
     /// `pull`'s count of lost events, readable while a reader waits.
     missed: AtomicU64,
-    callback: Mutex<Option<Worker>>,
+    callbacks: Arc<EventCallbacks>,
 }
 
 /// The pull queue while one reader holds it. Dropping it publishes the
@@ -166,12 +287,15 @@ pub unsafe extern "C" fn datum_connect_client_new(
         let c = Box::new(datum_connect_client {
             client,
             shared: Arc::new(Shared {
-                run: Mutex::new(Run::Idle),
+                run: Mutex::new(RunState {
+                    outcome: Run::Idle,
+                    closing: false,
+                }),
                 active: watch::Sender::new(false),
             }),
             pull,
             missed: AtomicU64::new(0),
-            callback: Mutex::new(None),
+            callbacks: Arc::default(),
         });
         // SAFETY: out-parameter contract.
         unsafe { out(out_client, Box::into_raw(c), "out_client") }
@@ -181,8 +305,12 @@ pub unsafe extern "C" fn datum_connect_client_new(
 /// Starts the client on `device` and returns at once. The run goes on
 /// until `datum_connect_client_stop` or a terminal state;
 /// `datum_connect_client_wait` gives its outcome. A client runs once at a
-/// time: `DATUM_CONNECT_ERR_ALREADY_RUNNING` otherwise. Once a run has
-/// ended, the client can be started again. The device must outlive the run.
+/// time, and a device serves one run at a time.
+/// A conflicting start returns `DATUM_CONNECT_ERR_ALREADY_RUNNING`. A
+/// start from a callback while the client is closing returns
+/// `DATUM_CONNECT_ERR_STOPPED`.
+/// Once a run has ended, the client can be started again. The device must
+/// outlive the run and should be dedicated to one VPC.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn datum_connect_client_start(
     client: *const datum_connect_client,
@@ -195,16 +323,17 @@ pub unsafe extern "C" fn datum_connect_client_start(
         let d = unsafe { handle(device, "device") }?;
         let rt = runtime()?;
         let mut run = lock(&c.shared.run);
-        if matches!(*run, Run::Running) {
+        if run.closing {
+            return Err(stopped());
+        }
+        if matches!(run.outcome, Run::Running) {
             return Err(Fail::new(
                 DATUM_CONNECT_ERR_ALREADY_RUNNING,
                 "the client is already running",
             ));
         }
-        // `run` claims the client now, not when the task first polls it,
-        // so a `datum_connect_client_stop` right after this call ends the run.
-        let running = c.client.run(d.device.clone());
-        *run = Run::Running;
+        let running = c.client.try_run(d.device.clone())?;
+        run.outcome = Run::Running;
         c.shared.active.send_replace(true);
         let shared = c.shared.clone();
         rt.spawn(async move {
@@ -215,7 +344,8 @@ pub unsafe extern "C" fn datum_connect_client_start(
                     format!("the run failed: {e}"),
                 ))
             });
-            *lock(&shared.run) = Run::Done(outcome);
+            let mut run = lock(&shared.run);
+            run.outcome = Run::Done(outcome);
             shared.active.send_replace(false);
         });
         Ok(())
@@ -267,7 +397,7 @@ pub unsafe extern "C" fn datum_connect_client_wait(
             // No lock is held here: other calls on the client go on.
             block_on_timeout(timeout, c.shared.ended())?;
         }
-        let outcome = match &*lock(&c.shared.run) {
+        let outcome = match &lock(&c.shared.run).outcome {
             Run::Idle => {
                 return Err(Fail::new(
                     DATUM_CONNECT_ERR_NOT_RUNNING,
@@ -371,10 +501,11 @@ pub type datum_connect_event_fn =
 /// in progress to return: once it has returned, the old callback is not
 /// called again and its `user_data` may be freed.
 /// `datum_connect_client_free` does the same. The exception is a call from
-/// inside the event callback itself, which doesn't wait for the call it is
-/// made from. Because it waits, a thread that the callback needs in order
-/// to return must not make this call. Of calls made at the same time, the
-/// last one wins.
+/// inside the event callback itself, which may use its `user_data` until
+/// it returns. The replacement begins delivering after that return.
+/// Because this function waits, a thread that the callback needs in order
+/// to return must not make this call. Concurrent calls publish changes one
+/// at a time while delivery remains serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn datum_connect_client_set_event_callback(
     client: *const datum_connect_client,
@@ -384,53 +515,14 @@ pub unsafe extern "C" fn datum_connect_client_set_event_callback(
     guard(|| {
         // SAFETY: handle contract.
         let c = unsafe { handle(client, "client") }?;
-        let rt = runtime()?;
-        // Subscribed before the old callback stops, so no event falls
-        // between the two.
-        let mut events = c.client.events();
-        let old = lock(&c.callback).take();
-        if let Some(old) = old {
-            old.stop();
-        }
-        let Some(f) = callback else {
-            return Ok(());
-        };
-        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        let ud = UserData::new(user_data);
-        let thread = std::thread::Builder::new()
-            .name("datum-connect-events".into())
-            .spawn(move || {
-                rt.block_on(async move {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = &mut stop_rx => return,
-                            e = events.recv() => {
-                                let Some(e) = e else { return };
-                                let de = datum_connect_event { event: e };
-                                // SAFETY: the caller's function and data.
-                                unsafe { f(ud.ptr(), &de) };
-                            }
-                        }
-                    }
-                });
-            })
-            .map_err(|e| {
-                Fail::new(
-                    DATUM_CONNECT_ERR_TRANSIENT,
-                    format!("start the event thread: {e}"),
-                )
-            })?;
-        let new = Worker {
-            stop: stop_tx,
-            thread,
-        };
-        // A callback another thread installed meanwhile loses to this one.
-        let raced = lock(&c.callback).replace(new);
-        if let Some(raced) = raced {
-            raced.stop();
-        }
-        Ok(())
+        let next = callback.map(|call| Subscription {
+            callback: Arc::new(EventCallback {
+                call,
+                data: UserData::new(user_data),
+            }),
+            events: c.client.events(),
+        });
+        c.callbacks.replace(runtime()?, next)
     })
 }
 
@@ -517,16 +609,17 @@ pub unsafe extern "C" fn datum_connect_client_free(
     }
     guard(|| -> R {
         refuse_in_callback()?;
-        // SAFETY: a handle from this library, freed once.
-        let c = unsafe { Box::from_raw(client) };
+        // SAFETY: the live handle remains shared until callbacks have returned.
+        let c = unsafe { handle(client, "client") }?;
+        // An already delivering event callback can call start while we wait.
+        lock(&c.shared.run).closing = true;
         c.client.stop();
         if c.shared.running() {
             block_on(c.shared.ended())?;
         }
-        let worker = lock(&c.callback).take();
-        if let Some(worker) = worker {
-            worker.stop();
-        }
+        c.callbacks.close();
+        // SAFETY: the caller owns this handle and the worker has stopped.
+        drop(unsafe { Box::from_raw(client) });
         Ok(())
     })
 }

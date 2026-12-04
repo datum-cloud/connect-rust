@@ -374,7 +374,9 @@ async fn core_14_credential_source_failure_retried_with_backoff() {
     let cfg = masque_config(&p, TransportMode::H2);
     let mut h = Harness::with(p, cfg, source);
     let d = h.wait(State::Down).await;
-    assert!(d.error.unwrap().to_string().contains("keychain locked"));
+    let error = d.error.unwrap();
+    assert_eq!(error.kind(), &ErrorKind::Transient);
+    assert_eq!(error.to_string(), "credential source failed");
     h.wait(State::Up).await;
     // The source is asked again after 50ms, then after 100ms: the times it
     // was called don't depend on when this test gets to run.
