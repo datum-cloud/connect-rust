@@ -127,6 +127,10 @@ jobs:
           # Each target builds on a runner of its own architecture, so the
           # archive test below runs what it links.
           - target: x86_64-apple-darwin
+            # GitHub is retiring its Intel macOS runners. When this label
+            # goes, the target can cross-compile from the Apple Silicon
+            # runner, with the archive test run under Rosetta or dropped
+            # for this target.
             os: macos-26-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
