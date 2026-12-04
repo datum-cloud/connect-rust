@@ -107,24 +107,62 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
+          # Built in an Alpine chroot, so the shared library links against
+          # musl and Alpine's libgcc_s rather than the runner's glibc. The
+          # runner's architecture matches, so nothing is emulated, and
+          # apk-tools is the runner's build of the version setup-alpine
+          # pins. Ubuntu 24.04, because setup-alpine runs `sudo -E`, which
+          # the sudo of the Ubuntu 26.04 image refuses
+          # (jirutka/setup-alpine#39).
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            alpine: x86_64
+            apk-tools: https://gitlab.alpinelinux.org/api/v4/projects/5/packages/generic/v2.14.10/x86_64/apk.static#!sha256!34bb1a96f0258982377a289392d4ea9f3f4b767a4bb5806b1b87179b79ad8a1c
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            alpine: aarch64
+            apk-tools: https://gitlab.alpinelinux.org/api/v4/projects/5/packages/generic/v2.14.10/aarch64/apk.static#!sha256!e471d35aa221d031abe9b6288aede12a8e9f1a398954e5a2e1d1bce1727b4ef4
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # The musl targets run their steps in the Alpine chroot, whose shell is
+    # BusyBox sh: the scripts below keep to POSIX sh.
     defaults:
       run:
-        shell: bash
+        shell: ${{ matrix.alpine && 'alpine.sh {0}' || 'bash' }}
     env:
       TARGET: ${{ matrix.target }}
       NAME: libdatum_connect-${{ inputs.tag || 'preview' }}-${{ matrix.target }}
+      # Rust's musl targets link the C runtime statically by default, which
+      # rules out a shared library.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=-crt-static
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=-crt-static
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.commit }}
+      # Alpine 3.23 has musl 1.2.5, the floor the README states (as 3.22
+      # does), and the first rustup that installs the toolchain
+      # rust-toolchain.toml names.
+      - name: Set up Alpine
+        if: matrix.alpine
+        uses: jirutka/setup-alpine@ae3b3ddba35054804fc4a3507b519fa7e8152050 # v1.4.1
+        with:
+          arch: ${{ matrix.alpine }}
+          apk-tools-url: ${{ matrix.apk-tools }}
+          branch: v3.23
+          packages: binutils build-base cmake rustup
       - name: Install the pinned Rust toolchain
         run: |
+          if ! command -v rustup >/dev/null; then
+            rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+            bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+            export PATH="$bin:$PATH"
+            echo "$bin" >> "$GITHUB_PATH"
+          fi
           rustup toolchain install --no-self-update
           rustup target add "$TARGET"
       # rustc reports the system libraries the static library needs; the
@@ -143,12 +181,12 @@ jobs:
           out="target/$TARGET/release"
           mkdir -p "dist/$NAME/lib" "dist/$NAME/include"
           case "$RUNNER_OS" in
-            Linux) libs=(libdatum_connect.so libdatum_connect.a) ;;
-            macOS) libs=(libdatum_connect.dylib libdatum_connect.a) ;;
-            Windows) libs=(datum_connect.dll datum_connect.dll.lib datum_connect.lib) ;;
+            Linux) libs="libdatum_connect.so libdatum_connect.a" ;;
+            macOS) libs="libdatum_connect.dylib libdatum_connect.a" ;;
+            Windows) libs="datum_connect.dll datum_connect.dll.lib datum_connect.lib" ;;
             *) exit 1 ;;
           esac
-          for f in "${libs[@]}"; do
+          for f in $libs; do
             test -s "$out/$f"
             cp "$out/$f" "dist/$NAME/lib/"
           done
@@ -171,7 +209,7 @@ jobs:
             tar -czf "$NAME.tar.gz" "$NAME"
           fi
       - name: Check the glibc the library needs
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.alpine
         run: |
           needs=$(objdump -T "target/$TARGET/release/libdatum_connect.so" |
             grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
@@ -192,14 +230,14 @@ jobs:
           else
             tar -xzf "dist/$NAME.tar.gz" -C unpacked
           fi
-          version=()
+          set --
           if [ "$TAG" != preview ]; then
-            version=(-DSDK_VERSION="${TAG#v}")
+            set -- -DSDK_VERSION="${TAG#v}"
           fi
           cmake -S datum-connect-ffi/tests/archive -B consumer \
             -DSDK_ROOT="$PWD/unpacked/$NAME" \
             -DSTATIC_LIBS_FILE="$PWD/static-libs.txt" \
-            "${version[@]}"
+            "$@"
           cmake --build consumer --config Release
           export PATH="$PWD/unpacked/$NAME/lib:$PATH"
           ctest --test-dir consumer -C Release --output-on-failure

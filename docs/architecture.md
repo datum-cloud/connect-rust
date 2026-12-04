@@ -593,7 +593,8 @@ CORE-12 (`Replaced`) is the one blocked scenario. It can't run against any provi
 | --------------------------------- | ------------------------------------------------------- | ---------------------------------------- |
 | Linux x86_64 GNU                  | Native tests, FFI smoke tests, privileged network tests | Shared and static; built on Ubuntu 22.04 |
 | Linux aarch64 GNU                 | Native tests and FFI smoke tests                        | Shared and static; built on Ubuntu 22.04 |
-| Linux x86_64 musl                 | Cross-target Cargo check                                | —                                        |
+| Linux x86_64 musl                 | Cross-target Cargo check                                | Shared and static; built on Alpine 3.23  |
+| Linux aarch64 musl                | —                                                       | Shared and static; built on Alpine 3.23  |
 | macOS aarch64                     | Native tests and FFI smoke tests                        | Shared and static                        |
 | Windows x86_64 MSVC               | Native Rust tests                                       | DLL, import library and static library   |
 | iOS aarch64 device and simulator  | Static library build                                    | —                                        |
@@ -608,7 +609,8 @@ Every version is written down once: the toolchain the repository builds with in 
 The release workflow runs by hand for an existing tag and draft release. The tag must name the workflow commit and be reachable from `main`. Every target builds the commit verified by the first job. It:
 
 - refuses a tag that is not `v` and the crate version, and checks that `NOTICE` is current;
-- builds the Linux archives on Ubuntu 22.04, the oldest hosted runner, and fails if the shared library needs a glibc newer than 2.35, the floor the README states;
+- builds the glibc Linux archives on Ubuntu 22.04, the oldest hosted runner, and fails if the shared library needs a glibc newer than 2.35, the floor the README states;
+- builds the musl Linux archives in an Alpine 3.23 chroot (`jirutka/setup-alpine`) on a runner of the same architecture, so the shared library links against musl and Alpine's `libgcc_s` rather than the runner's glibc. Rust's musl targets link the C runtime statically by default, which rules out a shared library, so these builds set `-C target-feature=-crt-static`. The chroot runs steps with BusyBox sh, so the build job's scripts keep to POSIX sh;
 - packs the shared and static libraries, the header, `LICENSE` and `NOTICE` per target, with the Linux shared library under its SONAME and `libdatum_connect.so` as a link to it;
 - unpacks each archive and builds a C program against it with CMake (`datum-connect-ffi/tests/archive`), once with the shared library and once with the static one, linking the static one with the system libraries rustc reports;
 - checks that the tag still points to the build commit, attests the archives and attaches them and their SHA-256 checksums (`libdatum_connect-<tag>-SHA256SUMS`) to the draft. The maintainer publishes the draft once the assets are ready.
