@@ -185,7 +185,7 @@ async fn session_02_reason_2_refetches_the_credential() {
         // for a different credential.
         let p = provider().await;
         p.set_opening(false, false);
-        let (source, _) = counting(vec![p.token(), "rotated".into()]);
+        let (source, calls) = counting(vec![p.token(), "rotated".into()]);
         let cfg = masque_config(&p, mode).with_test_timers(
             Duration::from_millis(500),
             Duration::from_secs(2),
@@ -214,6 +214,9 @@ async fn session_02_reason_2_refetches_the_credential() {
             "{mode:?}: {:?}",
             t.elapsed()
         );
+        // The credential was fetched once for the reason, and that one was
+        // used after the wait: the source was not asked a third time.
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{mode:?}");
         h.stop().await;
     }
 }

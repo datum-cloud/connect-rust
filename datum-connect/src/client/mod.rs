@@ -586,15 +586,18 @@ impl Client {
                         continue;
                     }
                 };
-                if first_up.is_some() && next != token {
+                // The credential fetched here is the one the next attempt
+                // uses, so the source is asked once. The refusal rules apply
+                // to that attempt as to any with a refetched credential.
+                let at_once = first_up.is_some() && next != token;
+                pending = Some(next);
+                if at_once {
                     // A session that was up, and a different credential: no
-                    // reason to wait. The refusal rules apply to this
-                    // attempt as to any with a refetched credential.
+                    // reason to wait.
                     info!("credential expired; reconnecting with a fresh one");
-                    pending = Some(next);
                 } else {
                     // The same credential, or a session that never came up:
-                    // wait out the backoff, then ask the source again.
+                    // wait out the backoff first.
                     self.wait(&mut wait).await;
                 }
                 continue;
