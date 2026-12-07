@@ -15,7 +15,7 @@ use ipnet::Ipv6Net;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use super::config::{DEFAULT_H3_RETRY, MAX_H3_RETRY, Resolved, TransportMode};
+use super::config::{DEFAULT_H3_RETRY, HttpMode, MAX_H3_RETRY, Resolved};
 use super::packet::{self, Verdict};
 use super::session::{SendOutcome, Session};
 use super::{Config, DialError, h2, h3};
@@ -107,13 +107,13 @@ impl Tunnel {
     /// Opens a session on the first transport that admits it. The flag is
     /// true when HTTP/3 was tried, or skipped, and HTTP/2 used instead.
     async fn connect(&self, token: &BearerToken) -> Result<(Session, bool), Error> {
-        let mut order: &[Transport] = match self.cfg.transport {
-            TransportMode::H3 => &[Transport::H3],
-            TransportMode::H2 => &[Transport::H2],
-            TransportMode::Auto => &[Transport::H3, Transport::H2],
+        let mut order: &[Transport] = match self.cfg.http {
+            HttpMode::H3 => &[Transport::H3],
+            HttpMode::H2 => &[Transport::H2],
+            HttpMode::Auto => &[Transport::H3, Transport::H2],
         };
         let mut skipped = false;
-        if self.cfg.transport == TransportMode::Auto
+        if self.cfg.http == HttpMode::Auto
             && let Some(d) = self.selector().skipped_for()
         {
             info!(retry_in = ?d, "skipping HTTP/3 after it failed");
@@ -128,7 +128,7 @@ impl Tunnel {
                     if !d.try_other_transport {
                         return Err(d.error);
                     }
-                    if *t == Transport::H3 && self.cfg.transport == TransportMode::Auto {
+                    if *t == Transport::H3 && self.cfg.http == HttpMode::Auto {
                         self.selector().h3_missed();
                     }
                     info!(transport = %t, error = %d.error, "transport failed");
@@ -152,8 +152,7 @@ impl Tunnel {
         if first.transport == Transport::H3 {
             self.selector().h3_up();
         }
-        let move_back =
-            fallback && self.cfg.transport == TransportMode::Auto && self.cfg.h3_retry.is_some();
+        let move_back = fallback && self.cfg.http == HttpMode::Auto && self.cfg.h3_retry.is_some();
         let dial_h3 = || -> Upgrade<'_> { Box::pin(h3::dial(&self.cfg, token)) };
         self.forward(first, fallback, move_back, &dial_h3, link, reporter)
             .await
@@ -327,7 +326,12 @@ impl Tunnel {
                             info!("moved back to HTTP/3 without a reconnect");
                             reporter.up(network.clone(), cur.path);
                         }
-                        Err(d) if *d.error.kind() == ErrorKind::CredentialRefused => {
+                        // The provider refused the credential, or ended the
+                        // new session as another client's: not a failed
+                        // move, but the end of this tunnel.
+                        Err(d) if d.error.is_terminal()
+                            || *d.error.kind() == ErrorKind::CredentialRefused =>
+                        {
                             return d.error;
                         }
                         Err(d) => {
@@ -356,8 +360,9 @@ impl Tunnel {
     }
 
     /// Handles the end of the current session. During a move back to
-    /// HTTP/3 it waits for the move; otherwise the attempt ends with the
-    /// returned error.
+    /// HTTP/3, a `SESSION_END` with reason 3 is the provider admitting the
+    /// new session, so it waits for the move. Every other end, including
+    /// one without a reason, ends the attempt with the returned error.
     fn session_ended(
         &self,
         err: Error,
@@ -365,7 +370,7 @@ impl Tunnel {
         pending: &mut Option<Error>,
         grace: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     ) -> Option<Error> {
-        if upgrading {
+        if upgrading && err.session_end_reason() == Some(3) {
             if pending.is_none() {
                 debug!(error = %err, "HTTP/2 session ended during the move to HTTP/3");
                 *pending = Some(err);
@@ -731,6 +736,38 @@ mod tests {
         }
     }
 
+    // SESSION-01, SESSION-02 and SESSION-03 at unit level: while the move to
+    // HTTP/3 dials, the HTTP/2 session's end is the handoff only with reason
+    // 3. Any other end, with a reason or without, ends the attempt at once.
+    #[tokio::test(start_paused = true)]
+    async fn only_reason_3_is_the_handoff_during_a_move() {
+        let ends = [
+            (Error::session_ended(1), Some(1)),
+            (Error::session_ended(2), Some(2)),
+            (Error::session_ended(0), Some(0)),
+            (Error::session_ended(9), Some(9)),
+            (Error::transient("provider closed HTTP/2"), None),
+        ];
+        for (end, reason) in ends {
+            let tunnel = tunnel();
+            let (reporter, client) = Reporter::detached();
+            let (dev, _tx, _rx) = Device::packets(4);
+            let link = Arc::new(DeviceLink::new(dev));
+            let (h2, h2_remote) = session(Transport::H2, false);
+            let dial = || -> Upgrade<'_> { Box::pin(std::future::pending()) };
+            let forward = tunnel.forward(h2, true, true, &dial, link, reporter);
+            let script = async move {
+                until(&client, "fallback", |c| c.state() == State::Fallback).await;
+                tokio::time::sleep(DEFAULT_H3_RETRY + Duration::from_secs(1)).await;
+                h2_remote.end.end(end);
+            };
+            let (err, ()) = tokio::time::timeout(WAIT, async { tokio::join!(forward, script) })
+                .await
+                .expect("the attempt did not end");
+            assert_eq!(err.session_end_reason(), reason, "{err}");
+        }
+    }
+
     async fn h2_end_during_move_back() {
         let tunnel = tunnel();
         let (reporter, client) = Reporter::detached();
@@ -755,9 +792,9 @@ mod tests {
             until(&client, "fallback", |c| c.state() == State::Fallback).await;
             tokio::time::sleep(DEFAULT_H3_RETRY + Duration::from_secs(1)).await;
             assert_eq!(dials.load(Ordering::SeqCst), 1);
-            h2_remote
-                .end
-                .end(Error::transient("provider closed HTTP/2"));
+            // The provider ends the HTTP/2 session with reason 3 as it
+            // admits the client's new one.
+            h2_remote.end.end(Error::session_ended(3));
             tx.send(outbound_packet()).await.unwrap();
             // Well inside the handoff grace.
             tokio::time::sleep(Duration::from_secs(1)).await;

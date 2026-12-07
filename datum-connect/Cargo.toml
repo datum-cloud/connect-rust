@@ -28,6 +28,7 @@ fuzzing = []
 
 [dependencies]
 bytes.workspace = true
+getrandom = "0.4"
 h2.workspace = true
 # The opt-in feature exposes the peer's SETTINGS, which the client must
 # check before Extended CONNECT; the workspace's exact pin keeps that

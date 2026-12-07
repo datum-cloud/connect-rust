@@ -120,7 +120,7 @@ def cmd(c):
     return reply
 
 
-assert lib.datum_connect_contract_version() == b"0.1"
+assert lib.datum_connect_contract_version() == b"0.2"
 
 # Logs: count them, and look for credentials.
 secrets = [hello["token"], "rotated-token-py", "Bearer "]

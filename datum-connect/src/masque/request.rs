@@ -18,6 +18,7 @@ pub(crate) const PATH: &str = "/.well-known/masque/ip/*/*/";
 
 pub(crate) const VPC_HEADER: &str = "galactic-vpc";
 pub(crate) const CONTRACT_VERSION_HEADER: &str = "galactic-contract-version";
+pub(crate) const CLIENT_ID_HEADER: &str = "galactic-client-id";
 pub(crate) const SDK_VERSION_HEADER: &str = "galactic-sdk-version";
 pub(crate) const CONTRACT_VERSIONS_HEADER: &str = "galactic-contract-versions";
 
@@ -32,12 +33,40 @@ pub(crate) fn build(cfg: &Resolved, token: &BearerToken) -> Result<Request<()>, 
         .header("capsule-protocol", "?1")
         .header(http::header::AUTHORIZATION, authorization(token)?)
         .header(VPC_HEADER, cfg.vpc.clone())
-        .header(CONTRACT_VERSION_HEADER, CONTRACT_VERSION);
+        .header(CONTRACT_VERSION_HEADER, CONTRACT_VERSION)
+        .header(CLIENT_ID_HEADER, cfg.client_id.as_str());
     if cfg.send_sdk_version {
         req = req.header(SDK_VERSION_HEADER, SDK_VERSION);
     }
     req.body(())
         .map_err(|e| Error::transient("masque: build request").with_source(e))
+}
+
+/// A fresh `galactic-client-id`: 16 random bytes in unpadded base64url, 22
+/// characters. A client makes one when it is created and sends it on every
+/// session.
+pub(crate) fn new_client_id() -> Result<String, Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| Error::invalid_config(format!("masque: no random source: {e}")))?;
+    Ok(base64url(&bytes))
+}
+
+/// Unpadded base64url (RFC 4648, section 5).
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        // A chunk of k bytes makes k + 1 characters.
+        for i in 0..=chunk.len() {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize]));
+        }
+    }
+    out
 }
 
 const BEARER: &[u8] = b"Bearer ";
@@ -193,9 +222,24 @@ mod tests {
         assert_eq!(h[VPC_HEADER], "ns/vpc");
         assert_eq!(h[CONTRACT_VERSION_HEADER], CONTRACT_VERSION);
         assert_eq!(h[SDK_VERSION_HEADER], SDK_VERSION);
+        assert_eq!(h[CLIENT_ID_HEADER].len(), 22);
         assert_eq!(h[http::header::AUTHORIZATION], "Bearer tok");
         assert!(h[http::header::AUTHORIZATION].is_sensitive());
         assert!(!format!("{req:?}").contains("tok"));
+    }
+
+    #[test]
+    fn client_id_is_22_base64url_characters_and_differs() {
+        let a = new_client_id().unwrap();
+        assert_eq!(a.len(), 22);
+        assert!(
+            a.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        assert_ne!(a, new_client_id().unwrap());
+        assert_eq!(base64url(b"Man"), "TWFu");
+        assert_eq!(base64url(b"Ma"), "TWE");
+        assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
     }
 
     // The copy of the token made for the header is in a wiped buffer that

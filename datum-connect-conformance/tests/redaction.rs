@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use datum_connect::credential::{BearerToken, Callback, Static};
-use datum_connect::masque::TransportMode;
+use datum_connect::masque::HttpMode;
 use datum_connect::{Error, ErrorKind, State};
 use datum_connect_conformance::H3Mode;
 
@@ -50,7 +50,7 @@ async fn no_credentials_in_trace_logs() {
     let wrong = "wrong-credential-value";
 
     // Up on each transport, with traffic.
-    for mode in [TransportMode::H3, TransportMode::H2] {
+    for mode in [HttpMode::H3, HttpMode::H2] {
         let mut h = Harness::new(mode).await;
         h.wait(State::Up).await;
         h.send(DST, 100, 64).await;
@@ -60,7 +60,7 @@ async fn no_credentials_in_trace_logs() {
     // A fallback and a move back.
     let p = provider().await;
     p.set_h3(H3Mode::Refuse(503));
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let mut h = Harness::with(p, cfg, Arc::new(Static::new(token).unwrap()));
     h.wait(State::Fallback).await;
     h.provider.set_h3(H3Mode::Normal);
@@ -68,13 +68,13 @@ async fn no_credentials_in_trace_logs() {
     h.stop().await;
     // A refused credential.
     let p = provider().await;
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let mut h = Harness::with(p, cfg, Arc::new(Static::new(wrong).unwrap()));
     h.wait(State::Revoked).await;
     let _ = h.result().await;
 
     let p = provider().await;
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let fetched = AtomicBool::new(false);
     let source = Callback::new(move || {
         let refetch = fetched.swap(true, Ordering::Relaxed);

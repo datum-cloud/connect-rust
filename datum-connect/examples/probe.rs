@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use datum_connect::credential::CredentialSource;
-use datum_connect::masque::{self, TransportMode};
+use datum_connect::masque::{self, HttpMode};
 use datum_connect::{Client, Config, Device, Network, State};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout_at};
@@ -70,15 +70,15 @@ async fn main() -> ExitCode {
         }
     };
 
-    let transports = match cli.flags.transport {
-        TransportMode::Auto => vec![TransportMode::H3, TransportMode::H2],
+    let transports = match cli.flags.http {
+        HttpMode::Auto => vec![HttpMode::H3, HttpMode::H2],
         t => vec![t],
     };
     let mut ok = true;
     for t in transports {
-        let name = if t == TransportMode::H3 { "h3" } else { "h2" };
+        let name = if t == HttpMode::H3 { "h3" } else { "h2" };
         let mut cfg = s.masque.clone();
-        cfg.transport = t;
+        cfg.http = t;
         cfg.h3_retry = None;
         match probe(
             name,

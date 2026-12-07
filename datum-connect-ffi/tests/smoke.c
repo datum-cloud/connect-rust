@@ -285,8 +285,8 @@ static void test_arguments(void) {
   expect(datum_connect_credential_file(bad, sizeof bad, &cred), DATUM_CONNECT_ERR_UTF8, "a non-UTF-8 path");
   expect(datum_connect_credential_static("", 0, &cred), DATUM_CONNECT_ERR_INVALID_CONFIG, "an empty token");
   expect(datum_connect_credential_callback(NULL, NULL, &cred), DATUM_CONNECT_ERR_NULL, "a NULL credential callback");
-  expect(datum_connect_config_set_transport(cfg, 9), DATUM_CONNECT_ERR_INVALID_ARGUMENT, "transport mode 9");
-  check(datum_connect_config_set_transport(cfg, DATUM_CONNECT_MODE_AUTO), "transport mode");
+  expect(datum_connect_config_set_http(cfg, 9), DATUM_CONNECT_ERR_INVALID_ARGUMENT, "HTTP mode 9");
+  check(datum_connect_config_set_http(cfg, DATUM_CONNECT_MODE_AUTO), "HTTP mode");
   datum_connect_config_free(cfg);
 
   /* A prefix's text, and its length checked. */
@@ -364,7 +364,7 @@ int main(int argc, char **argv) {
   watchdog(120);
   /* Before anything starts the library. */
   test_init();
-  if (strcmp(datum_connect_contract_version(), "0.1") != 0) fail("contract version %s", datum_connect_contract_version());
+  if (strcmp(datum_connect_contract_version(), "0.2") != 0) fail("contract version %s", datum_connect_contract_version());
   if (datum_connect_abi_version() != DATUM_CONNECT_ABI_VERSION) fail("ABI version");
   test_arguments();
   test_stop_right_after_start();

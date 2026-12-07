@@ -17,7 +17,7 @@ pub enum ErrorKind {
     CredentialRefused,
     /// The credential stays refused. Terminal.
     Revoked,
-    /// Another session took over this client's identity. Terminal.
+    /// Another client took over this connector. Terminal.
     Replaced,
     /// The provider doesn't support the contract version the SDK meets.
     /// Terminal.
@@ -55,6 +55,9 @@ pub struct Error {
     kind: ErrorKind,
     message: String,
     source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    /// The reason of the `SESSION_END` capsule that ended the session, if
+    /// that is what this error is.
+    session_end: Option<u64>,
 }
 
 impl Error {
@@ -64,6 +67,7 @@ impl Error {
             kind,
             message: message.into(),
             source: None,
+            session_end: None,
         }
     }
 
@@ -96,6 +100,36 @@ impl Error {
         )
     }
 
+    /// The error for a session the provider ended with a `SESSION_END`
+    /// capsule of this reason. Reason 1 is `Replaced`, and reason 2
+    /// `CredentialRefused`; the rest are transient, and the client tells
+    /// them apart by [`Error::session_end_reason`].
+    pub(crate) fn session_ended(reason: u64) -> Self {
+        let (kind, what) = match reason {
+            1 => (
+                ErrorKind::Replaced,
+                "another client took over this connector",
+            ),
+            2 => (
+                ErrorKind::CredentialRefused,
+                "the credential expired or was retired",
+            ),
+            3 => (
+                ErrorKind::Transient,
+                "a newer session of this client took over",
+            ),
+            _ => (ErrorKind::Transient, "no reason given"),
+        };
+        let mut e = Self::new(kind, format!("masque: provider ended the session: {what}"));
+        e.session_end = Some(reason);
+        e
+    }
+
+    /// The reason of the `SESSION_END` that ended the session, if any.
+    pub(crate) fn session_end_reason(&self) -> Option<u64> {
+        self.session_end
+    }
+
     pub(crate) fn invalid_config(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::InvalidConfig, message)
     }
@@ -121,6 +155,7 @@ impl fmt::Debug for Error {
             .field("kind", &self.kind)
             .field("message", &self.message)
             .field("source", &self.source.as_ref().map(|s| s.to_string()))
+            .field("session_end", &self.session_end)
             .finish()
     }
 }

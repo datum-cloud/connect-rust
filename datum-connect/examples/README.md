@@ -31,7 +31,7 @@ In a container, the tunnel needs `--cap-add NET_ADMIN --device /dev/net/tun`, an
 
 The tunnel example creates the TUN interface `masque0` and routes the VPC's destinations through it, so while it runs any process on the host reaches gVPC workloads directly.
 
-The probe opens one session per transport, one after the other. The provider refuses a connector's new session with a 503 until it has released the previous one, so the second transport can take up to a minute to come up; the probe retries for 90 seconds. Pass `--transport h2` to probe one transport on its own.
+The probe opens one session per transport, one after the other. The provider refuses a connector's new session with a 503 until it has released the previous one, so the second transport can take up to a minute to come up; the probe retries for 90 seconds. Pass `--http h2` to probe one transport on its own.
 
 ## Configure
 
@@ -46,7 +46,7 @@ Every flag also reads an environment variable.
 | `--vpc`             | `MASQUE_VPC`             | `Galactic-VPC` selector, `namespace/name`. Default: the `vpc` field of the grant JSON, so it's needed only for a bare credential or to override the grant                 |
 | `--credential-file` | `MASQUE_CREDENTIAL_FILE` | File with the credential, or the JSON `grant create` prints                                                                                                               |
 | `--credential-env`  |                          | The variable holding the credential or grant JSON when there's no file. Default `MASQUE_CREDENTIAL`                                                                       |
-| `--transport`       | `MASQUE_TRANSPORT`       | `auto` (default), `h3` or `h2`                                                                                                                                            |
+| `--http`            | `MASQUE_HTTP`            | `auto` (default), `h3` or `h2`                                                                                                                                            |
 | `--h3-retry`        | `MASQUE_H3_RETRY`        | After falling back to HTTP/2, how long to wait before moving back to HTTP/3 without a reconnect, such as `30s` (the default) or `2m`; negative turns it off (tunnel only) |
 | `--log-level`       | `MASQUE_LOG_LEVEL`       | `error`, `warn`, `info` (default), `debug` or `trace`                                                                                                                     |
 | `--tun`             | `MASQUE_TUN`             | TUN interface name, default `masque0` (tunnel only)                                                                                                                       |

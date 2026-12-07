@@ -564,6 +564,37 @@ impl Client {
                 return Err(err);
             }
 
+            if err.session_end_reason() == Some(2) {
+                // The provider ended the session because its credential
+                // expired or was retired. Report it, then take the
+                // credential again.
+                inner.emit(Event::failed(State::Down, err.clone()));
+                if let Some(up_at) = first_up
+                    && up_at.elapsed() >= inner.stable_after()
+                {
+                    wait = inner.backoff.initial;
+                }
+                let next = match inner.credential.credential().await {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.down(source_failure(), &mut wait).await;
+                        continue;
+                    }
+                };
+                if first_up.is_some() && next != token {
+                    // A session that was up, and a different credential: no
+                    // reason to wait. The refusal rules apply to this
+                    // attempt as to any with a refetched credential.
+                    info!("credential expired; reconnecting with a fresh one");
+                    pending = Some(next);
+                } else {
+                    // The same credential, or a session that never came up:
+                    // wait out the backoff, then ask the source again.
+                    self.wait(&mut wait).await;
+                }
+                continue;
+            }
+
             if *err.kind() == ErrorKind::CredentialRefused && first_up.is_none() {
                 if refetched {
                     return Err(self.revoke(&err, "a fresh credential was refused too"));
@@ -609,6 +640,13 @@ impl Client {
         let inner = &self.inner;
         warn!(error = %err, retry_in = ?*wait, "tunnel down");
         inner.emit(Event::failed(State::Down, err));
+        self.wait(wait).await;
+    }
+
+    /// Waits out the backoff and doubles it. A network change cuts the wait
+    /// short and resets it.
+    async fn wait(&self, wait: &mut Duration) {
+        let inner = &self.inner;
         tokio::select! {
             _ = inner.changed() => {
                 info!("network changed; retrying now");

@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use datum_connect::credential::{CredentialSource, Static};
 use datum_connect::device::{PacketReceiver, PacketSender};
-use datum_connect::masque::{self, TransportMode};
+use datum_connect::masque::{self, HttpMode};
 use datum_connect::{Backoff, Client, Config, Device, Error, Event, Events, State};
 use datum_connect_conformance::provider::wire;
 use datum_connect_conformance::{ProviderOptions, TestProvider};
@@ -54,7 +54,7 @@ pub fn long_backoff() -> Backoff {
 }
 
 /// A MASQUE configuration for `p` with the suite's short timers.
-pub fn masque_config(p: &TestProvider, transport: TransportMode) -> masque::Config {
+pub fn masque_config(p: &TestProvider, transport: HttpMode) -> masque::Config {
     p.masque_config()
         .with_test_timers(
             Duration::from_millis(500),
@@ -63,7 +63,7 @@ pub fn masque_config(p: &TestProvider, transport: TransportMode) -> masque::Conf
             Duration::from_millis(200),
             Duration::from_secs(1),
         )
-        .with_transport(transport)
+        .with_http(transport)
         .with_dial_timeout(Duration::from_secs(2))
         .with_h3_retry(Some(Duration::from_millis(500)))
 }
@@ -85,7 +85,7 @@ pub async fn provider() -> TestProvider {
 
 impl Harness {
     /// A provider and a client with a static credential, not yet running.
-    pub async fn new(transport: TransportMode) -> Harness {
+    pub async fn new(transport: HttpMode) -> Harness {
         let p = provider().await;
         let cred = Arc::new(Static::new(p.token()).unwrap());
         let cfg = masque_config(&p, transport);

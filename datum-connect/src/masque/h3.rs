@@ -35,10 +35,7 @@ const INITIAL_MTU: u16 = 1350;
 const MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
 
 fn other(e: Error) -> DialError {
-    DialError {
-        error: e,
-        try_other_transport: true,
-    }
+    DialError::new(e)
 }
 
 /// Opens a CONNECT-IP session over HTTP/3.

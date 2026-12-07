@@ -48,6 +48,14 @@ pub fn capsule(typ: u64, value: &[u8]) -> Bytes {
     b.freeze()
 }
 
+/// The `SESSION_END` capsule type.
+pub const SESSION_END: u64 = 0x6761_6c02;
+
+/// A `SESSION_END` capsule with this value.
+pub fn session_end_capsule(value: &[u8]) -> Bytes {
+    capsule(SESSION_END, value)
+}
+
 /// An ADDRESS_ASSIGN capsule assigning `prefix`, or only an IPv4 address
 /// when `prefix` is `None`.
 pub fn address_assign(prefix: Option<Ipv6Net>) -> Bytes {

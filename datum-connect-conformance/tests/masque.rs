@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Contract scenarios MASQUE-01 to MASQUE-25: the MASQUE tunnel over both
+//! Contract scenarios MASQUE-01 to MASQUE-26: the MASQUE tunnel over both
 //! transports, against the test provider.
 
 #![allow(clippy::unwrap_used)]
@@ -15,14 +15,15 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use datum_connect::credential::{BearerToken, Callback, Static};
-use datum_connect::masque::{self, TransportMode};
+use datum_connect::masque::{self, HttpMode};
 use datum_connect::{Client, Config, ErrorKind, Event, State, Transport};
+use datum_connect_conformance::provider::SESSION_END_NEWER_SESSION;
 use datum_connect_conformance::provider::wire;
 use datum_connect_conformance::{H3Mode, ProviderOptions, TestProvider};
 use ipnet::Ipv6Net;
 use std::net::Ipv6Addr;
 
-const BOTH: [TransportMode; 2] = [TransportMode::H3, TransportMode::H2];
+const BOTH: [HttpMode; 2] = [HttpMode::H3, HttpMode::H2];
 
 fn net(s: &str) -> Ipv6Net {
     s.parse().unwrap()
@@ -37,7 +38,7 @@ fn transports(p: &TestProvider) -> Vec<Transport> {
 async fn on_fallback(cfg: impl FnOnce(&mut masque::Config), then: H3Mode) -> (Harness, Event) {
     let p = provider().await;
     p.set_h3(H3Mode::Refuse(503));
-    let mut c = masque_config(&p, TransportMode::Auto);
+    let mut c = masque_config(&p, HttpMode::Auto);
     cfg(&mut c);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, c, cred);
@@ -71,7 +72,7 @@ async fn masque_01_config_without_authority_or_vpc_rejected() {
     }
 }
 
-async fn forwards_both_ways(mode: TransportMode, transport: Transport) {
+async fn forwards_both_ways(mode: HttpMode, transport: Transport) {
     let mut h = Harness::new(mode).await;
     let up = h.wait(State::Up).await;
     assert_eq!(up.path.unwrap().transport, transport);
@@ -92,12 +93,12 @@ async fn forwards_both_ways(mode: TransportMode, transport: Transport) {
 
 #[tokio::test]
 async fn masque_02_assigned_and_forwards_over_h3() {
-    forwards_both_ways(TransportMode::H3, Transport::H3).await;
+    forwards_both_ways(HttpMode::H3, Transport::H3).await;
 }
 
 #[tokio::test]
 async fn masque_03_assigned_and_forwards_over_h2() {
-    forwards_both_ways(TransportMode::H2, Transport::H2).await;
+    forwards_both_ways(HttpMode::H2, Transport::H2).await;
 }
 
 #[tokio::test]
@@ -147,7 +148,7 @@ async fn masque_04_refusals_map_to_errors() {
             vec![]
         };
         p.refuse(Some((status, headers)));
-        let cfg = masque_config(&p, TransportMode::Auto);
+        let cfg = masque_config(&p, HttpMode::Auto);
         let cred = Arc::new(Static::new(p.token()).unwrap());
         let mut h = Harness::with(p, cfg, cred);
         let mut err = None;
@@ -170,7 +171,7 @@ async fn masque_05_h3_unanswered_or_503_falls_back() {
     for mode in [H3Mode::Unanswered, H3Mode::Refuse(503)] {
         let p = provider().await;
         p.set_h3(mode);
-        let cfg = masque_config(&p, TransportMode::Auto);
+        let cfg = masque_config(&p, HttpMode::Auto);
         let cred = Arc::new(Static::new(p.token()).unwrap());
         let mut h = Harness::with(p, cfg, cred);
         let e = h.wait(State::Fallback).await;
@@ -260,7 +261,7 @@ async fn masque_08_failed_move_keeps_h2_and_waits_longer() {
 #[tokio::test]
 async fn masque_09_no_move_back_when_fixed_or_off() {
     // Fixed HTTP/2: never HTTP/3.
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(transports(&h.provider), vec![Transport::H2]);
@@ -289,7 +290,7 @@ async fn masque_10_move_back_refusing_credential_reconnects_with_fresh_one() {
         };
         async move { BearerToken::new(t) }
     }));
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let mut h = Harness::with(p, cfg, source);
     h.wait(State::Fallback).await;
     h.provider.rotate_token("fresh-token");
@@ -335,7 +336,8 @@ async fn masque_12_provider_ending_h2_when_move_fails_reconnects() {
     let (mut h, _) = on_fallback(|_| {}, H3Mode::Unanswered).await;
     // The move starts after h3_retry and hangs on the unanswered UDP.
     tokio::time::sleep(Duration::from_millis(700)).await;
-    h.provider.end_session();
+    // As the provider does when it admits a new session of the same client.
+    h.provider.end_session_with(SESSION_END_NEWER_SESSION);
     let d = h.wait(State::Down).await;
     let err = d.error.unwrap().to_string();
     assert!(err.contains("moving back"), "{err}");
@@ -448,6 +450,29 @@ async fn masque_17_outside_prefix_dropped_and_counted() {
 }
 
 #[tokio::test]
+async fn masque_26_received_packets_outside_the_prefix_are_dropped_and_counted() {
+    for mode in BOTH {
+        let mut h = Harness::new(mode).await;
+        h.wait(State::Up).await;
+        // A packet from the provider to an address outside the assigned
+        // prefix, then one to the client's own address.
+        assert!(h.provider.inject(wire::ipv6_packet(DST, OUTSIDE, 100, 64)));
+        assert!(h.provider.inject(wire::ipv6_packet(DST, SRC, 100, 64)));
+        let got = h.recv().await;
+        assert_eq!(
+            &got[24..40],
+            &SRC.octets(),
+            "{mode:?}: only the inside packet arrives"
+        );
+        assert!(h.quiet_for(Duration::from_millis(200)).await, "{mode:?}");
+        let stats = h.client.stats();
+        assert_eq!((stats.dropped, stats.packets_in), (1, 1), "{mode:?}");
+        assert_eq!(h.client.state(), State::Up);
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn masque_18_malformed_capsule_ends_session() {
     for mode in BOTH {
         let mut h = Harness::new(mode).await;
@@ -507,7 +532,7 @@ fn addr_ranges_capsule(ranges: &[(Ipv6Addr, Ipv6Addr)]) -> bytes::Bytes {
 
 #[tokio::test]
 async fn masque_19_network_built_from_assignment_and_routes() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     let up = h.wait(State::Up).await;
     let n = up.network.unwrap();
     assert_eq!(n.prefix, net(PREFIX));
@@ -540,7 +565,7 @@ async fn masque_19_network_built_from_assignment_and_routes() {
     })
     .await
     .unwrap();
-    let cfg = masque_config(&p, TransportMode::H3);
+    let cfg = masque_config(&p, HttpMode::H3);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     let n = h.wait(State::Up).await.network.unwrap();
@@ -557,7 +582,7 @@ async fn masque_19_network_built_from_assignment_and_routes() {
     })
     .await
     .unwrap();
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     let n = h.wait(State::Up).await.network.unwrap();
@@ -648,7 +673,7 @@ fn wide_ranges(n: u16) -> Vec<(Ipv6Addr, Ipv6Addr)> {
 // routes, and one past either limit is malformed and ends the session.
 #[tokio::test]
 async fn masque_19_route_advertisement_past_the_limits_ends_session() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
     // At the limits, on the same session. The IPv4 range `ranges_capsule`
     // adds counts as a range too.
@@ -685,7 +710,7 @@ async fn masque_19_no_assignment_is_an_error() {
     })
     .await
     .unwrap();
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     let d = h.wait(State::Down).await;
@@ -695,10 +720,7 @@ async fn masque_19_no_assignment_is_an_error() {
 
 #[tokio::test]
 async fn masque_20_new_routes_reported_without_reconnect() {
-    for (mode, state) in [
-        (TransportMode::H3, State::Up),
-        (TransportMode::H2, State::Up),
-    ] {
+    for (mode, state) in [(HttpMode::H3, State::Up), (HttpMode::H2, State::Up)] {
         let mut h = Harness::new(mode).await;
         h.wait(state).await;
         h.provider.advertise(vec![net(ROUTE), net(ROUTE_2)]);
@@ -799,9 +821,9 @@ async fn masque_24_no_sdk_version_is_admitted() {
 
 #[tokio::test]
 async fn masque_25_refused_contract_version_is_incompatible() {
-    for mode in [TransportMode::Auto, TransportMode::H2] {
+    for mode in [HttpMode::Auto, HttpMode::H2] {
         let p = TestProvider::start(ProviderOptions {
-            contract_versions: vec!["0.2".into(), "0.3".into()],
+            contract_versions: vec!["0.1".into(), "0.3".into()],
             ..Default::default()
         })
         .await
@@ -811,7 +833,7 @@ async fn masque_25_refused_contract_version_is_incompatible() {
         let mut h = Harness::with(p, cfg, cred);
         let e = h.wait(State::Incompatible).await;
         let want = ErrorKind::IncompatibleContract {
-            supported: vec!["0.2".into(), "0.3".into()],
+            supported: vec!["0.1".into(), "0.3".into()],
         };
         assert_eq!(e.error.unwrap().kind(), &want);
         assert_eq!(h.result().await.unwrap_err().kind(), &want);
@@ -893,7 +915,7 @@ async fn provider_without_extended_connect_gets_no_request() {
         let mut h = Harness::with(p, cfg, cred);
         let err = down_error(&mut h).await;
         assert_eq!(err.kind(), &ErrorKind::Transient, "{mode:?}: {err}");
-        if mode == TransportMode::H2 {
+        if mode == HttpMode::H2 {
             // HTTP/2 SETTINGS arrive before the client has to decide.
             assert!(err.to_string().contains("Extended CONNECT"), "{err}");
         }
@@ -912,7 +934,7 @@ async fn h3_provider_without_datagrams_is_not_used() {
     };
     // Fixed to HTTP/3: the session can't carry packets, so it is not up.
     let p = TestProvider::start(options()).await.unwrap();
-    let cfg = masque_config(&p, TransportMode::H3);
+    let cfg = masque_config(&p, HttpMode::H3);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     let err = down_error(&mut h).await;
@@ -922,7 +944,7 @@ async fn h3_provider_without_datagrams_is_not_used() {
 
     // Auto: HTTP/2 carries the tunnel instead.
     let p = TestProvider::start(options()).await.unwrap();
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     let e = h.wait(State::Fallback).await;
@@ -976,7 +998,7 @@ async fn provider_admission_rules_reach_the_client() {
 // client skips everything else without ending the session.
 #[tokio::test]
 async fn h3_datagrams_for_other_streams_and_contexts_are_skipped() {
-    let mut h = Harness::new(TransportMode::H3).await;
+    let mut h = Harness::new(HttpMode::H3).await;
     h.wait(State::Up).await;
     let packet = |len| wire::ipv6_packet(DST, SRC, len, 30);
     let p = &h.provider;
@@ -1008,7 +1030,7 @@ async fn h3_datagrams_for_other_streams_and_contexts_are_skipped() {
 
 #[tokio::test]
 async fn h2_datagram_capsules_for_other_contexts_are_skipped() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
     let mut other = vec![1]; // context ID 1
     other.extend_from_slice(&wire::ipv6_packet(DST, SRC, 101, 30));

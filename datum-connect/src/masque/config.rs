@@ -19,7 +19,7 @@ use crate::error::Error;
 /// Which HTTP versions the tunnel may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
-pub enum TransportMode {
+pub enum HttpMode {
     /// HTTP/3, falling back to HTTP/2. The default.
     #[default]
     Auto,
@@ -33,11 +33,11 @@ pub enum TransportMode {
 /// fields, and the `with_` methods change the rest.
 ///
 /// ```
-/// use datum_connect::masque::{Config, TransportMode};
+/// use datum_connect::masque::{Config, HttpMode};
 ///
 /// let config = Config::new("masque.example.net", "tenant-ns/vpc")
 ///     .with_endpoint("192.0.2.1:443")
-///     .with_transport(TransportMode::H2);
+///     .with_http(HttpMode::H2);
 /// assert_eq!(config.endpoint.as_deref(), Some("192.0.2.1:443"));
 /// ```
 #[derive(Clone)]
@@ -57,10 +57,10 @@ pub struct Config {
     /// trust store.
     pub root_cas_pem: Option<Vec<u8>>,
     /// Which HTTP versions to use.
-    pub transport: TransportMode,
+    pub http: HttpMode,
     /// How long a tunnel on HTTP/2 waits before trying to move back to
     /// HTTP/3, doubling after each failure up to 15 minutes. `None` never
-    /// moves back. Defaults to 30 seconds.
+    /// moves back. Zero is the same as `None`. Defaults to 30 seconds.
     pub h3_retry: Option<Duration>,
     /// Bounds one connection attempt: connecting and the request. Defaults
     /// to 15 seconds.
@@ -140,7 +140,7 @@ impl Config {
             endpoint: None,
             server_name: None,
             root_cas_pem: None,
-            transport: TransportMode::Auto,
+            http: HttpMode::Auto,
             h3_retry: Some(DEFAULT_H3_RETRY),
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
             timers: Timers::default(),
@@ -174,8 +174,8 @@ impl Config {
 
     /// Sets which HTTP versions to use.
     #[must_use]
-    pub fn with_transport(mut self, transport: TransportMode) -> Self {
-        self.transport = transport;
+    pub fn with_http(mut self, http: HttpMode) -> Self {
+        self.http = http;
         self
     }
 
@@ -203,7 +203,7 @@ impl fmt::Debug for Config {
             .field("endpoint", &self.endpoint)
             .field("server_name", &self.server_name)
             .field("root_cas_pem", &self.root_cas_pem.as_ref().map(|_| "[set]"))
-            .field("transport", &self.transport)
+            .field("http", &self.http)
             .field("h3_retry", &self.h3_retry)
             .field("dial_timeout", &self.dial_timeout)
             .finish()
@@ -225,11 +225,13 @@ pub(crate) struct Resolved {
     pub(crate) endpoint: (String, u16),
     pub(crate) server_name: ServerName<'static>,
     pub(crate) roots: Option<Arc<RootCertStore>>,
-    pub(crate) transport: TransportMode,
+    pub(crate) http: HttpMode,
     pub(crate) h3_retry: Option<Duration>,
     pub(crate) dial_timeout: Duration,
     pub(crate) timers: Timers,
     pub(crate) send_sdk_version: bool,
+    /// The client's `galactic-client-id`, the same on every session.
+    pub(crate) client_id: String,
 }
 
 /// Splits `host[:port]`, with IPv6 literals in brackets, defaulting the
@@ -347,22 +349,20 @@ impl Config {
                 "masque: dial timeout must be more than zero",
             ));
         }
-        if self.h3_retry.is_some_and(|d| d.is_zero()) {
-            return Err(Error::invalid_config(
-                "masque: h3_retry must be more than zero, or None",
-            ));
-        }
+        // An h3Retry of 0 turns the move back to HTTP/3 off, as `None` does.
+        let h3_retry = self.h3_retry.filter(|d| !d.is_zero());
         Ok(Resolved {
             uri,
             vpc,
             endpoint,
             server_name,
             roots,
-            transport: self.transport,
-            h3_retry: self.h3_retry,
+            http: self.http,
+            h3_retry,
             dial_timeout: self.dial_timeout,
             timers: self.timers,
             send_sdk_version: self.send_sdk_version,
+            client_id: request::new_client_id()?,
         })
     }
 }
@@ -528,13 +528,18 @@ mod tests {
         assert_eq!(c.resolve().unwrap().endpoint, ("127.0.0.1".into(), 4433));
     }
 
+    // An h3Retry of 0 turns the move back off, as `None` does.
+    #[test]
+    fn zero_h3_retry_turns_the_move_back_off() {
+        let mut c = Config::new("masque.example.net", "ns/vpc");
+        c.h3_retry = Some(Duration::ZERO);
+        assert_eq!(c.resolve().unwrap().h3_retry, None);
+    }
+
     #[test]
     fn rejects_bad_roots_and_timers() {
         let mut c = Config::new("masque.example.net", "ns/vpc");
         c.root_cas_pem = Some(b"not pem".to_vec());
-        assert!(c.resolve().is_err());
-        let mut c = Config::new("masque.example.net", "ns/vpc");
-        c.h3_retry = Some(Duration::ZERO);
         assert!(c.resolve().is_err());
         let mut c = Config::new("masque.example.net", "ns/vpc");
         c.dial_timeout = Duration::ZERO;

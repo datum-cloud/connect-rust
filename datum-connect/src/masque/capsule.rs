@@ -21,6 +21,17 @@ pub(crate) const ADDRESS_ASSIGN: u64 = 0x01;
 /// The ROUTE_ADVERTISEMENT capsule (RFC 9484).
 pub(crate) const ROUTE_ADVERTISEMENT: u64 = 0x03;
 
+/// The `SESSION_END` capsule: the provider says why it ends a session.
+/// Datum's own capsule types are above `0x3fffffff`, so it travels as an
+/// 8-byte varint.
+pub(crate) const SESSION_END: u64 = 0x6761_6c02;
+
+/// The reason in a `SESSION_END` capsule's value: its first varint. Bytes
+/// after it are ignored, and an empty or truncated value gives no reason (0).
+pub(crate) fn session_end_reason(value: &[u8]) -> u64 {
+    get_varint(value).map_or(0, |(reason, _)| reason)
+}
+
 /// The longest capsule value accepted. A longer one is malformed.
 pub(crate) const MAX_CAPSULE: u64 = 64 * 1024;
 
@@ -300,6 +311,38 @@ pub(crate) mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, ADDRESS_ASSIGN);
         assert_eq!(got[1], (0x99, Bytes::from_static(b"unknown")));
+    }
+
+    // The contract's example: reason 1 is `c0 00 00 00 67 61 6c 02 01 01`.
+    #[test]
+    fn session_end_capsule_matches_the_contract_example() {
+        let bytes = [0xc0, 0, 0, 0, 0x67, 0x61, 0x6c, 0x02, 0x01, 0x01];
+        let mut d = Decoder::default();
+        d.push(&bytes);
+        let (typ, value) = d.next().unwrap().unwrap();
+        assert_eq!(typ, SESSION_END);
+        assert_eq!(session_end_reason(&value), 1);
+        assert_eq!(capsule(SESSION_END, &[1]), bytes);
+    }
+
+    #[test]
+    fn session_end_reason_ignores_trailing_bytes_and_empty_values() {
+        assert_eq!(session_end_reason(&[]), 0);
+        assert_eq!(session_end_reason(&[3]), 3);
+        assert_eq!(session_end_reason(&[2, 9, 9, 9]), 2);
+        // Any encoding of the reason: 3 as a two-byte varint.
+        assert_eq!(session_end_reason(&[0x40, 3]), 3);
+        // A truncated varint is no reason.
+        assert_eq!(session_end_reason(&[0x40]), 0);
+    }
+
+    // Every encoding of a type and a length is accepted, minimal or not.
+    #[test]
+    fn decoder_accepts_every_varint_encoding() {
+        let mut d = Decoder::default();
+        // Type 0x41 in 4 bytes, length 2 in 2 bytes.
+        d.push(&[0x80, 0, 0, 0x41, 0x40, 2, 7, 8]);
+        assert_eq!(d.next().unwrap(), Some((0x41, Bytes::from_static(&[7, 8]))));
     }
 
     #[test]

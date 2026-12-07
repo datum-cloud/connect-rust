@@ -13,7 +13,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::task::JoinHandle;
 
-use super::wire::{get_varint, put_varint};
+use super::wire::{get_varint, put_varint, session_end_capsule};
 use super::{Ctl, Shared, admitted_response};
 
 pub(crate) fn serve(
@@ -117,7 +117,18 @@ async fn request(
                 Some(Ctl::Capsule(b)) => { let _ = send.send_data(b).await; }
                 Some(Ctl::Packet(p)) => { let _ = conn.send_datagram(datagram(&p)); }
                 Some(Ctl::H3Datagram(build)) => { let _ = conn.send_datagram(build(quarter)); }
-                Some(Ctl::End) | None => {
+                Some(Ctl::End { session_end, reset }) => {
+                    if let Some(value) = session_end {
+                        let _ = send.send_data(session_end_capsule(&value)).await;
+                    }
+                    if reset {
+                        send.stop_stream(::h3::error::Code::H3_INTERNAL_ERROR);
+                    } else {
+                        let _ = send.finish().await;
+                    }
+                    break;
+                }
+                None => {
                     let _ = send.finish().await;
                     break;
                 }

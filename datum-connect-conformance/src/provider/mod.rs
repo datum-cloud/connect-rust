@@ -8,8 +8,11 @@
 //! Datum's provider does, and follows the rules a client can observe: a
 //! missing credential gets 401, a wrong one or a wrong VPC 403, an
 //! unsupported contract version 400 with the supported versions, and a
-//! connector has one session at a time. Between steps a test can change its
-//! behavior: refuse HTTP/3, rotate its token, end the session, change the
+//! connector has one session at a time: it ends the old one when it admits
+//! a new one, with a `SESSION_END` capsule that says whether the new session
+//! is the same client's (reason 3) or another's (reason 1). Between steps a
+//! test can change its behavior: refuse HTTP/3, rotate its token, end the
+//! session with or without a reason, change the
 //! assignment, or go silent. It can also misbehave on purpose: leave out
 //! Extended CONNECT or HTTP Datagrams, stop reading an HTTP/2 session, and
 //! send HTTP/3 datagrams a client must skip.
@@ -29,6 +32,13 @@ use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use ipnet::Ipv6Net;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+
+/// `SESSION_END` reason: another client took over the connector.
+pub const SESSION_END_REPLACED: u64 = 1;
+/// `SESSION_END` reason: the credential expired or was retired.
+pub const SESSION_END_CREDENTIAL: u64 = 2;
+/// `SESSION_END` reason: a newer session of the same client took over.
+pub const SESSION_END_NEWER_SESSION: u64 = 3;
 
 /// The provider's URI template path.
 pub const PATH: &str = "/.well-known/masque/ip/*/*/";
@@ -90,6 +100,8 @@ pub struct RequestRecord {
     pub transport: Transport,
     /// `galactic-contract-version`, if sent.
     pub contract_version: Option<String>,
+    /// `galactic-client-id`, if sent.
+    pub client_id: Option<String>,
     /// `galactic-sdk-version`, if sent.
     pub sdk_version: Option<String>,
     /// The status the provider answered.
@@ -109,12 +121,31 @@ pub(crate) enum Ctl {
     Packet(Vec<u8>),
     /// A raw QUIC datagram; HTTP/2 sessions ignore it.
     H3Datagram(DatagramBuilder),
-    End,
+    /// Ends the session: with a `SESSION_END` capsule holding this value,
+    /// if any, and then a clean close, or a reset of the stream.
+    End {
+        session_end: Option<Bytes>,
+        reset: bool,
+    },
+}
+
+impl Ctl {
+    /// A clean end with no reason, as the provider did before `SESSION_END`.
+    pub(crate) fn plain_end() -> Self {
+        Ctl::End {
+            session_end: None,
+            reset: false,
+        }
+    }
 }
 
 struct Current {
     id: u64,
     ctl: mpsc::UnboundedSender<Ctl>,
+    client_id: Option<String>,
+    /// Whether the session's request carried contract version 0.2, the
+    /// first to have `SESSION_END`.
+    session_end: bool,
 }
 
 struct State {
@@ -200,6 +231,7 @@ impl Shared {
         s.requests.push(RequestRecord {
             transport,
             contract_version: header("galactic-contract-version"),
+            client_id: header("galactic-client-id"),
             sdk_version: header("galactic-sdk-version"),
             status: decision
                 .as_ref()
@@ -207,13 +239,29 @@ impl Shared {
             at: std::time::Instant::now(),
         });
         decision?;
+        let client_id = header("galactic-client-id");
         if let Some(old) = s.current.take() {
-            let _ = old.ctl.send(Ctl::End);
+            // The provider keeps one session per connector. It says why it
+            // ends the old one, on the sessions that have the capsule.
+            let reason = if client_id.is_some() && old.client_id == client_id {
+                SESSION_END_NEWER_SESSION
+            } else {
+                SESSION_END_REPLACED
+            };
+            let _ = old.ctl.send(Ctl::End {
+                session_end: old.session_end.then(|| wire::varint(reason)),
+                reset: false,
+            });
         }
         let (tx, rx) = mpsc::unbounded_channel();
         s.next_id += 1;
         let id = s.next_id;
-        s.current = Some(Current { id, ctl: tx });
+        s.current = Some(Current {
+            id,
+            ctl: tx,
+            client_id,
+            session_end: header("galactic-contract-version").is_some_and(|v| v == "0.2"),
+        });
         s.admitted.push(transport);
         Ok((id, rx))
     }
@@ -454,6 +502,12 @@ impl TestProvider {
         self.shared.send(Ctl::Capsule(wire::address_assign(prefix)));
     }
 
+    /// Assigns `prefix` to sessions admitted from now on, and leaves the
+    /// open session as it is.
+    pub fn assign_later(&self, prefix: Ipv6Net) {
+        self.shared.state().opts.prefix = prefix;
+    }
+
     /// Advertises `routes` to the open session and to later ones.
     pub fn advertise(&self, routes: Vec<Ipv6Net>) {
         let cap = wire::route_advertisement(&routes);
@@ -487,9 +541,26 @@ impl TestProvider {
         self.shared.state().stall_h2_reads = stall;
     }
 
-    /// Ends the open session, as the provider does when a grant expires.
+    /// Ends the open session with no reason and a clean close, as the
+    /// provider did before it had `SESSION_END`.
     pub fn end_session(&self) -> bool {
-        self.shared.send(Ctl::End)
+        self.shared.send(Ctl::plain_end())
+    }
+
+    /// Ends the open session as the provider does when it has a reason: a
+    /// `SESSION_END` capsule with this reason, then a clean close.
+    pub fn end_session_with(&self, reason: u64) -> bool {
+        self.end_session_raw(Some(wire::varint(reason)), false)
+    }
+
+    /// Ends the open session with a `SESSION_END` capsule whose value is
+    /// `value`, if any, then a clean close, or a reset of the stream when
+    /// `reset` is true.
+    pub fn end_session_raw(&self, value: Option<Bytes>, reset: bool) -> bool {
+        self.shared.send(Ctl::End {
+            session_end: value,
+            reset,
+        })
     }
 
     /// Whether a session is open.
@@ -560,6 +631,7 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(compatible("0.1", &s(&["0.1"])));
         assert!(!compatible("0.2", &s(&["0.1"])));
+        assert!(compatible("0.2", &s(&["0.1", "0.2"])));
         assert!(compatible("1.4", &s(&["1.0"])));
         assert!(!compatible("2.0", &s(&["1.0"])));
         assert!(!compatible("", &s(&["0.1"])));

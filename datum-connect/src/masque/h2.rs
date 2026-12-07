@@ -52,10 +52,7 @@ pub(crate) async fn connect_tcp(host: &str, port: u16) -> Result<(TcpStream, Soc
 }
 
 fn other(e: Error) -> DialError {
-    DialError {
-        error: e,
-        try_other_transport: true,
-    }
+    DialError::new(e)
 }
 
 /// Opens a CONNECT-IP session over HTTP/2.

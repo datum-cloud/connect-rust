@@ -58,8 +58,8 @@
 
 // The ABI version of this header. Adding functions keeps it; changing or
 // removing one increments it. On Linux it is also the number in the shared
-// library's name, `libdatum_connect.so.1`.
-#define DATUM_CONNECT_ABI_VERSION 1
+// library's name, `libdatum_connect.so.2`.
+#define DATUM_CONNECT_ABI_VERSION 2
 
 // What a call returned. `DATUM_CONNECT_OK` is success; the message for any
 // other status is available from `datum_connect_last_error_message` on the
@@ -207,7 +207,7 @@ typedef uint32_t datum_connect_log_level;
 #endif // __cplusplus
 
 // Which HTTP versions the tunnel uses.
-enum datum_connect_transport_mode
+enum datum_connect_http_mode
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
   : uint32_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -221,9 +221,9 @@ enum datum_connect_transport_mode
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
-typedef enum datum_connect_transport_mode datum_connect_transport_mode;
+typedef enum datum_connect_http_mode datum_connect_http_mode;
 #else
-typedef uint32_t datum_connect_transport_mode;
+typedef uint32_t datum_connect_http_mode;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -354,7 +354,7 @@ datum_connect_status datum_connect_last_error_message(char *buf, size_t len, siz
 // string.
 const char *datum_connect_status_name(int32_t status);
 
-// The contract version this library meets, such as `"0.1"`. A static
+// The contract version this library meets, such as `"0.2"`. A static
 // string.
 const char *datum_connect_contract_version(void);
 
@@ -515,9 +515,9 @@ datum_connect_status datum_connect_config_set_root_ca_pem(struct datum_connect_c
                                                           const uint8_t *pem,
                                                           size_t len);
 
-// Which HTTP versions to use: a `datum_connect_transport_mode`.
-datum_connect_status datum_connect_config_set_transport(struct datum_connect_config *config,
-                                                        uint32_t mode);
+// Which HTTP versions to use: a `datum_connect_http_mode`.
+datum_connect_status datum_connect_config_set_http(struct datum_connect_config *config,
+                                                   uint32_t mode);
 
 // How long a tunnel on HTTP/2 waits before trying HTTP/3 again, in
 // milliseconds. 0 never moves back. Defaults to 30 seconds.

@@ -11,8 +11,8 @@ use crate::util::{self, Fail, guard, shield};
 
 /// The ABI version of this header. Adding functions keeps it; changing or
 /// removing one increments it. On Linux it is also the number in the shared
-/// library's name, `libdatum_connect.so.1`.
-pub const DATUM_CONNECT_ABI_VERSION: u32 = 1;
+/// library's name, `libdatum_connect.so.2`.
+pub const DATUM_CONNECT_ABI_VERSION: u32 = 2;
 
 /// What a call returned. `DATUM_CONNECT_OK` is success; the message for any
 /// other status is available from `datum_connect_last_error_message` on the
@@ -187,7 +187,7 @@ fn status_name(status: i32) -> &'static CStr {
     }
 }
 
-/// The contract version this library meets, such as `"0.1"`. A static
+/// The contract version this library meets, such as `"0.2"`. A static
 /// string.
 #[unsafe(no_mangle)]
 pub extern "C" fn datum_connect_contract_version() -> *const c_char {
