@@ -151,6 +151,8 @@ struct Current {
 struct State {
     opts: ProviderOptions,
     h3_mode: H3Mode,
+    /// How long an HTTP/3 request waits before the provider decides on it.
+    h3_delay: std::time::Duration,
     refusal: Option<(u16, Vec<(String, String)>)>,
     stall_h2_reads: bool,
     admitted: Vec<Transport>,
@@ -174,6 +176,10 @@ impl Shared {
 
     pub(crate) fn h3_mode(&self) -> H3Mode {
         self.state().h3_mode
+    }
+
+    pub(crate) fn h3_delay(&self) -> std::time::Duration {
+        self.state().h3_delay
     }
 
     pub(crate) fn extended_connect(&self) -> bool {
@@ -410,6 +416,7 @@ impl TestProvider {
             state: Mutex::new(State {
                 opts,
                 h3_mode: H3Mode::Normal,
+                h3_delay: std::time::Duration::ZERO,
                 refusal: None,
                 stall_h2_reads: false,
                 admitted: Vec::new(),
@@ -478,6 +485,13 @@ impl TestProvider {
     /// Changes how HTTP/3 is answered.
     pub fn set_h3(&self, mode: H3Mode) {
         self.shared.state().h3_mode = mode;
+    }
+
+    /// Makes the provider wait this long before it decides on each HTTP/3
+    /// request from now on, so a test can act while a move to HTTP/3 is
+    /// still waiting to be admitted.
+    pub fn set_h3_delay(&self, delay: std::time::Duration) {
+        self.shared.state().h3_delay = delay;
     }
 
     /// Answers every request, on both transports, with this status and

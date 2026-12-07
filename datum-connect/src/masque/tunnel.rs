@@ -65,9 +65,16 @@ impl Selector {
             .filter(|d| !d.is_zero())
     }
 
-    /// A move back failed: double the wait and return it.
+    /// A network change ends the skip and starts the wait over.
+    fn network_changed(&mut self) {
+        self.wait = self.base;
+        self.skip_until = None;
+    }
+
+    /// A move back failed: double the wait, up to 15 minutes or `h3Retry` if
+    /// that is longer, and return it.
     fn h3_failed(&mut self) -> Duration {
-        self.wait = (self.wait.max(self.base) * 2).min(MAX_H3_RETRY);
+        self.wait = (self.wait.max(self.base) * 2).min(MAX_H3_RETRY.max(self.base));
         self.skip_until = Some(Instant::now() + self.wait);
         self.wait
     }
@@ -183,8 +190,8 @@ impl Tunnel {
         let mut assigned = true;
 
         let mut retry = move_back.then(|| {
-            let selector = self.selector();
-            let wait = selector.skipped_for().unwrap_or(selector.wait);
+            // The wait counts from when the tunnel comes up on HTTP/2.
+            let wait = self.selector().wait;
             Box::pin(tokio::time::sleep(wait))
         });
         let mut upgrade: Option<Upgrade<'a>> = None;
@@ -326,11 +333,17 @@ impl Tunnel {
                             info!("moved back to HTTP/3 without a reconnect");
                             reporter.up(network.clone(), cur.path);
                         }
-                        // The provider refused the credential, or ended the
-                        // new session as another client's: not a failed
-                        // move, but the end of this tunnel.
-                        Err(d) if d.error.is_terminal()
-                            || *d.error.kind() == ErrorKind::CredentialRefused =>
+                        // Only these end the tunnel: the provider refused the
+                        // credential (or ended the new session for it, reason
+                        // 2), or ended the new session as another client's
+                        // (reason 1). Every other refusal or failure of the
+                        // new session, such as a refused contract version, no
+                        // assignment or a status, only fails the move.
+                        Err(d)
+                            if matches!(
+                                d.error.kind(),
+                                ErrorKind::Replaced | ErrorKind::CredentialRefused
+                            ) =>
                         {
                             return d.error;
                         }
@@ -360,9 +373,11 @@ impl Tunnel {
     }
 
     /// Handles the end of the current session. During a move back to
-    /// HTTP/3, a `SESSION_END` with reason 3 is the provider admitting the
-    /// new session, so it waits for the move. Every other end, including
-    /// one without a reason, ends the attempt with the returned error.
+    /// HTTP/3 the move goes on, however the old session ended (reason 3,
+    /// reason 0, an unknown reason, no `SESSION_END`, or a reset), except
+    /// with reason 1 (another client took over) or reason 2 (the credential
+    /// expired): those end the attempt with the returned error, which drops
+    /// the new session. Outside a move every end ends the attempt.
     fn session_ended(
         &self,
         err: Error,
@@ -370,12 +385,13 @@ impl Tunnel {
         pending: &mut Option<Error>,
         grace: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     ) -> Option<Error> {
-        if upgrading && err.session_end_reason() == Some(3) {
+        if upgrading && !matches!(err.session_end_reason(), Some(1 | 2)) {
             if pending.is_none() {
                 debug!(error = %err, "HTTP/2 session ended during the move to HTTP/3");
                 *pending = Some(err);
                 // The provider ends the HTTP/2 session as it admits the HTTP/3
-                // one, so an end during the move is usually the handoff.
+                // one, so an end during the move is usually the handoff, and
+                // the move has its grace to finish.
                 *grace = Some(Box::pin(tokio::time::sleep(self.cfg.timers.handoff_grace)));
             }
             return None;
@@ -386,6 +402,10 @@ impl Tunnel {
 }
 
 impl client::Tunnel for Tunnel {
+    fn network_changed(&self) {
+        self.selector().network_changed();
+    }
+
     fn run<'a>(
         &'a self,
         token: &'a BearerToken,
@@ -577,6 +597,20 @@ mod tests {
         s.h3_up();
         assert_eq!(s.skipped_for(), None);
         assert_eq!(s.wait, Duration::from_secs(30));
+
+        // A network change ends the skip and starts the wait over.
+        s.h3_failed();
+        assert_eq!(s.skipped_for(), Some(Duration::from_secs(60)));
+        s.network_changed();
+        assert_eq!((s.skipped_for(), s.wait), (None, Duration::from_secs(30)));
+
+        // The wait grows to 15 minutes, or to `h3Retry` when that is longer.
+        let mut long = Selector {
+            base: Duration::from_secs(40 * 60),
+            wait: Duration::from_secs(40 * 60),
+            skip_until: None,
+        };
+        assert_eq!(long.h3_failed(), Duration::from_secs(40 * 60));
     }
 
     const PREFIX: &str = "2001:db8:1::/96";
@@ -736,17 +770,75 @@ mod tests {
         }
     }
 
-    // SESSION-01, SESSION-02 and SESSION-03 at unit level: while the move to
-    // HTTP/3 dials, the HTTP/2 session's end is the handoff only with reason
-    // 3. Any other end, with a reason or without, ends the attempt at once.
+    // SESSION-10 at unit level: while the move to HTTP/3 dials, the HTTP/2
+    // session's end, whether reason 3, reason 0, an unknown reason, no
+    // `SESSION_END` or a reset, lets the move go on for its grace.
     #[tokio::test(start_paused = true)]
-    async fn only_reason_3_is_the_handoff_during_a_move() {
+    async fn the_move_goes_on_after_the_old_session_ends_without_reason_1_or_2() {
+        let ends = [
+            Error::session_ended(3),
+            Error::session_ended(0),
+            Error::session_ended(9),
+            Error::transient("provider closed HTTP/2"),
+        ];
+        for end in ends {
+            let tunnel = tunnel();
+            let (reporter, client) = Reporter::detached();
+            let (dev, _tx, _rx) = Device::packets(4);
+            let link = Arc::new(DeviceLink::new(dev));
+            let (h2, h2_remote) = session(Transport::H2, false);
+            let dial = || -> Upgrade<'_> { Box::pin(std::future::pending()) };
+            let forward = tunnel.forward(h2, true, true, &dial, link, reporter);
+            // The attempt must outlast the end, well inside the grace.
+            during(forward, async move {
+                until(&client, "fallback", |c| c.state() == State::Fallback).await;
+                tokio::time::sleep(DEFAULT_H3_RETRY + Duration::from_secs(1)).await;
+                h2_remote.end.end(end);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            })
+            .await;
+        }
+    }
+
+    // A move's new session that is refused, assigns nothing or ends with an
+    // unremarkable reason only fails the move: the old session and the run
+    // stay (SESSION-12 at unit level).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_move_keeps_the_old_session_and_the_run() {
+        for refusal in [
+            ErrorKind::IncompatibleContract {
+                supported: vec!["0.1".into()],
+            },
+            ErrorKind::NoAssignment,
+            ErrorKind::ProviderStatus { status: 404 },
+            ErrorKind::Transient,
+        ] {
+            let tunnel = tunnel();
+            let (reporter, client) = Reporter::detached();
+            let (dev, _tx, _rx) = Device::packets(4);
+            let link = Arc::new(DeviceLink::new(dev));
+            let (h2, _h2_remote) = session(Transport::H2, false);
+            let dial = || -> Upgrade<'_> {
+                let kind = refusal.clone();
+                Box::pin(async move { Err(DialError::new(Error::new(kind, "refused"))) })
+            };
+            let forward = tunnel.forward(h2, true, true, &dial, link, reporter);
+            during(forward, async {
+                until(&client, "fallback", |c| c.state() == State::Fallback).await;
+                tokio::time::sleep(DEFAULT_H3_RETRY + Duration::from_secs(1)).await;
+                assert_eq!(client.state(), State::Fallback);
+            })
+            .await;
+        }
+    }
+
+    // SESSION-01, SESSION-11, SESSION-13 at unit level: during a move,
+    // reason 1 or 2 on the old session ends the attempt at once.
+    #[tokio::test(start_paused = true)]
+    async fn reason_1_or_2_ends_the_attempt_during_a_move() {
         let ends = [
             (Error::session_ended(1), Some(1)),
             (Error::session_ended(2), Some(2)),
-            (Error::session_ended(0), Some(0)),
-            (Error::session_ended(9), Some(9)),
-            (Error::transient("provider closed HTTP/2"), None),
         ];
         for (end, reason) in ends {
             let tunnel = tunnel();

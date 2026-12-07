@@ -20,7 +20,7 @@
 /// The literal behind [`REVISION`], so the URLs can be built with `concat!`.
 macro_rules! revision {
     () => {
-        "d7c6d00df7ca6718b7b0e0c85b54a8b4986720b1"
+        "7d0fadfd64383b2358d0bd5ea03da0ae73d1c473"
     };
 }
 

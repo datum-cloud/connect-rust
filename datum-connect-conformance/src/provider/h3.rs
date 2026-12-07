@@ -77,6 +77,10 @@ async fn request(
 ) {
     let protocol_ok =
         req.extensions().get::<::h3::ext::Protocol>() == Some(&::h3::ext::Protocol::CONNECT_IP);
+    let delay = shared.h3_delay();
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let (id, mut ctl) = match shared.admit(Transport::H3, &req, protocol_ok) {
         Ok(x) => x,
         Err(resp) => {

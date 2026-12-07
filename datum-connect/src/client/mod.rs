@@ -221,6 +221,10 @@ impl fmt::Debug for Config {
 /// tunnel ended. The client cancels it by dropping the future, so the future
 /// must do all device I/O itself: a task it spawns may not touch the device.
 pub(crate) trait Tunnel: Send + Sync {
+    /// The host's network changed: forget what an earlier network taught
+    /// the tunnel, such as a path to skip.
+    fn network_changed(&self) {}
+
     fn run<'a>(
         &'a self,
         token: &'a BearerToken,
@@ -543,6 +547,7 @@ impl Client {
             let err = match ended {
                 Ended::NetworkChanged => {
                     info!("network changed; reconnecting");
+                    inner.tunnel.network_changed();
                     wait = inner.backoff.initial;
                     inner.emit(Event::failed(
                         State::Down,
@@ -650,6 +655,7 @@ impl Client {
         tokio::select! {
             _ = inner.changed() => {
                 info!("network changed; retrying now");
+                inner.tunnel.network_changed();
                 *wait = inner.backoff.initial;
             }
             _ = tokio::time::sleep(*wait) => {

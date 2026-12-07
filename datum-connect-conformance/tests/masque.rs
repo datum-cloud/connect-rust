@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Contract scenarios MASQUE-01 to MASQUE-26: the MASQUE tunnel over both
+//! Contract scenarios MASQUE-01 to MASQUE-27: the MASQUE tunnel over both
 //! transports, against the test provider.
 
 #![allow(clippy::unwrap_used)]
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use datum_connect::credential::{BearerToken, Callback, Static};
 use datum_connect::masque::{self, HttpMode};
-use datum_connect::{Client, Config, ErrorKind, Event, State, Transport};
+use datum_connect::{Backoff, Client, Config, ErrorKind, Event, State, Transport};
 use datum_connect_conformance::provider::SESSION_END_NEWER_SESSION;
 use datum_connect_conformance::provider::wire;
 use datum_connect_conformance::{H3Mode, ProviderOptions, TestProvider};
@@ -199,6 +199,26 @@ async fn masque_06_reconnect_while_skipping_h3_goes_to_h2() {
     assert_eq!(
         transports(&h.provider),
         vec![Transport::H3, Transport::H2, Transport::H2]
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn masque_06_network_change_ends_the_h3_skip() {
+    let (mut h, _) = on_fallback(
+        |c| c.h3_retry = Some(Duration::from_secs(10)),
+        H3Mode::Refuse(503),
+    )
+    .await;
+    assert_eq!(transports(&h.provider), vec![Transport::H3, Transport::H2]);
+    // HTTP/3 is being skipped for 10s, but the host's network changed: it
+    // gets another try.
+    h.client.network_changed();
+    h.wait(State::Down).await;
+    h.wait(State::Fallback).await;
+    assert_eq!(
+        transports(&h.provider),
+        vec![Transport::H3, Transport::H2, Transport::H3, Transport::H2]
     );
     h.stop().await;
 }
@@ -468,6 +488,42 @@ async fn masque_26_received_packets_outside_the_prefix_are_dropped_and_counted()
         let stats = h.client.stats();
         assert_eq!((stats.dropped, stats.packets_in), (1, 1), "{mode:?}");
         assert_eq!(h.client.state(), State::Up);
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn masque_27_no_assignment_reports_down_and_retries_with_backoff() {
+    for mode in BOTH {
+        let p = provider().await;
+        p.set_opening(false, false);
+        let cfg = masque_config(&p, mode).with_test_timers(
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+        let cred = Arc::new(Static::new(p.token()).unwrap());
+        let mut h = Harness::with_backoff(
+            p,
+            cfg,
+            cred,
+            Backoff::new(Duration::from_millis(400), Duration::from_millis(400)),
+        );
+        let d = h.wait(State::Down).await;
+        assert_eq!(
+            d.error.unwrap().kind(),
+            &ErrorKind::NoAssignment,
+            "{mode:?}"
+        );
+        // It retries, after the backoff.
+        let p = &h.provider;
+        until("a retry", || p.requests().len() >= 2).await;
+        let r = h.provider.requests();
+        assert!(r[1].at - r[0].at >= Duration::from_millis(600), "{mode:?}");
+        h.provider.set_opening(true, true);
+        h.wait(State::Up).await;
         h.stop().await;
     }
 }

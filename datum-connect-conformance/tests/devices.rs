@@ -136,6 +136,10 @@ async fn dev_02_device_failure_ends_attempt() {
     let d = wait_state(&mut events, State::Down).await;
     assert_eq!(d.error.unwrap().kind(), &ErrorKind::Device);
     until("session closed", || !p.has_session()).await;
+    // It reconnects, after the backoff.
+    until("a second session", || p.requests().len() >= 2).await;
+    let r = p.requests();
+    assert!(r[1].at - r[0].at >= std::time::Duration::from_millis(40));
     client.stop();
     run.await.unwrap().unwrap();
 }

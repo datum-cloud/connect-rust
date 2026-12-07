@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Contract scenarios SESSION-01 to SESSION-09: how a session ends and how a
+//! Contract scenarios SESSION-01 to SESSION-13: how a session ends and how a
 //! move to a new session goes, against the test provider.
 //!
 //! The 5 seconds the contract gives a move to complete are shortened through
@@ -493,4 +493,167 @@ async fn session_09_reason_3_outside_a_move_reconnects_with_backoff() {
         assert_eq!(h.client.stats().reconnects, 1, "{mode:?}");
         h.stop().await;
     }
+}
+
+/// How many requests the provider answered on `transport` with this
+/// status.
+fn count_requests(p: &TestProvider, transport: Transport, status: u16) -> usize {
+    p.requests()
+        .iter()
+        .filter(|r| r.transport == transport && r.status == status)
+        .count()
+}
+
+#[tokio::test]
+async fn session_10_old_session_ending_without_reason_1_or_2_lets_the_move_finish() {
+    // Reason 0, no SESSION_END, and a reset: the move goes on, and it
+    // completes within the time it has after the old session's end.
+    let cases: [(&str, Option<Bytes>, bool); 3] = [
+        ("reason 0", Some(wire::varint(0)), false),
+        ("no SESSION_END", None, false),
+        ("reset", None, true),
+    ];
+    for (what, value, reset) in cases {
+        let (mut h, _) = on_fallback(backoff(), |c| c, H3Mode::Normal).await;
+        // The provider takes its time over HTTP/3: the move is under way,
+        // and the old session ends before it is admitted.
+        h.provider.set_h3_delay(Duration::from_millis(600));
+        move_in_progress().await;
+        assert!(h.provider.end_session_raw(value, reset), "{what}");
+        let up = h.wait(State::Up).await;
+        assert_eq!(up.path.unwrap().transport, Transport::H3, "{what}");
+        assert_eq!(h.client.stats().reconnects, 0, "{what}");
+        let evs = events_for(&mut h, Duration::from_millis(1200)).await;
+        assert!(
+            evs.iter().all(|e| e.state == State::Up),
+            "{what}: {:?}",
+            evs.iter().map(|e| e.state).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            h.provider.admitted(),
+            vec![Transport::H2, Transport::H3],
+            "{what}"
+        );
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn session_11_old_session_ending_with_reason_2_abandons_the_move() {
+    let p = provider().await;
+    p.set_h3(H3Mode::Refuse(503));
+    let (source, calls) = counting(vec![p.token(), "rotated".into()]);
+    let cfg = masque_config(&p, HttpMode::Auto);
+    let mut h = Harness::with_backoff(p, cfg, source, long_backoff());
+    h.wait(State::Fallback).await;
+    // The move hangs on an unanswered HTTP/3; later attempts get a 503.
+    h.provider.set_h3(H3Mode::Unanswered);
+    h.provider.rotate_token("rotated");
+    move_in_progress().await;
+    h.provider.set_h3(H3Mode::Refuse(503));
+    let t = Instant::now();
+    assert!(h.provider.end_session_with(SESSION_END_CREDENTIAL));
+    // Acts as reason 2 does: down with CredentialRefused, and, as the
+    // session had been up and the credential is a different one, back at
+    // once though the backoff is 30s.
+    let d = h.wait(State::Down).await;
+    assert_eq!(d.error.unwrap().kind(), &ErrorKind::CredentialRefused);
+    h.wait(State::Fallback).await;
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn session_12_failed_move_keeps_the_old_session_unless_the_credential_is_refused() {
+    // Refused with a contract version, and with a 404: the move fails, and
+    // the old session and the run stay.
+    let refusals: [(u16, Vec<(String, String)>); 2] = [
+        (
+            400,
+            vec![("galactic-contract-versions".into(), "0.1".into())],
+        ),
+        (404, vec![]),
+    ];
+    for (status, headers) in refusals {
+        let (mut h, _) = on_fallback(backoff(), |c| c, H3Mode::Normal).await;
+        h.provider.refuse(Some((status, headers)));
+        let p = &h.provider;
+        until("the refused move", || {
+            count_requests(p, Transport::H3, status) >= 1
+        })
+        .await;
+        let evs = events_for(&mut h, Duration::from_millis(500)).await;
+        assert!(
+            evs.is_empty(),
+            "{status}: {:?}",
+            evs.iter().map(|e| e.state).collect::<Vec<_>>()
+        );
+        assert_eq!(h.client.state(), State::Fallback, "{status}");
+        assert!(h.provider.has_session(), "{status}: the old session stays");
+        assert_eq!(h.client.stats().reconnects, 0, "{status}");
+        h.stop().await;
+    }
+
+    // Refused credential: both sessions close, `down` with
+    // `CredentialRefused`, and a reconnect after the backoff with the
+    // credential the source then returns.
+    let p = provider().await;
+    p.set_h3(H3Mode::Refuse(503));
+    let (source, _) = counting(vec![p.token(), "rotated".into()]);
+    let cfg = masque_config(&p, HttpMode::Auto);
+    let mut h = Harness::with_backoff(
+        p,
+        cfg,
+        source,
+        Backoff::new(Duration::from_secs(1), Duration::from_secs(1)),
+    );
+    h.wait(State::Fallback).await;
+    h.provider.rotate_token("rotated");
+    h.provider.set_h3(H3Mode::Normal);
+    let d = h.wait(State::Down).await;
+    assert_eq!(d.error.unwrap().kind(), &ErrorKind::CredentialRefused);
+    let at = Instant::now();
+    let p = &h.provider;
+    until("both sessions to close", || !p.has_session()).await;
+    h.wait(State::Up).await;
+    assert!(
+        at.elapsed() >= Duration::from_millis(800),
+        "{:?}",
+        at.elapsed()
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn session_13_new_session_ending_with_reason_2_abandons_the_move() {
+    let p = provider().await;
+    p.set_h3(H3Mode::Refuse(503));
+    let (source, calls) = counting(vec![p.token(), "rotated".into()]);
+    let cfg = masque_config(&p, HttpMode::Auto).with_test_timers(
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        Duration::from_secs(5),
+    );
+    let mut h = Harness::with_backoff(p, cfg, source, long_backoff());
+    h.wait(State::Fallback).await;
+    // The new session is admitted but delivers no network yet.
+    h.provider.set_opening(false, false);
+    h.provider.set_h3(H3Mode::Normal);
+    let p = &h.provider;
+    until("the HTTP/3 session", || p.admitted().len() == 2).await;
+    h.provider.set_opening(true, true);
+    h.provider.rotate_token("rotated");
+    let t = Instant::now();
+    assert!(h.provider.end_session_with(SESSION_END_CREDENTIAL));
+    let d = h.wait(State::Down).await;
+    assert_eq!(d.error.unwrap().kind(), &ErrorKind::CredentialRefused);
+    // As reason 2 on any session: back at once with the different
+    // credential, though the backoff is 30s.
+    h.wait(State::Up).await;
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    h.stop().await;
 }
