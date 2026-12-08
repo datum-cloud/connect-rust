@@ -400,6 +400,9 @@ impl Drop for TestProvider {
 impl TestProvider {
     /// Starts a provider on a free localhost port, for both transports.
     pub async fn start(opts: ProviderOptions) -> std::io::Result<TestProvider> {
+        // Deprecated in rustls 0.23.48; see `provider()` in datum-connect's
+        // masque/tls.rs. Test-only, so the key exchange offered is not at stake.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .map_err(std::io::Error::other)?;

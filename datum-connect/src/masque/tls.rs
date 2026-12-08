@@ -13,6 +13,11 @@ use rustls::crypto::CryptoProvider;
 use super::config::Resolved;
 use crate::error::Error;
 
+// TODO: rustls 0.23.48 deprecates the ring provider's `default_provider()`
+// (no post-quantum key exchange). Moving to the recommended provider changes
+// the key exchange the tunnel offers, so it needs its own change, checked
+// against the server side. Until then, keep the current behaviour.
+#[allow(deprecated)]
 pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
