@@ -37,7 +37,7 @@ h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-
 h3-quinn.workspace = true
 http.workspace = true
 ipnet.workspace = true
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls.workspace = true
 rustls-pki-types = "1"
 rustls-platform-verifier = "0.6"

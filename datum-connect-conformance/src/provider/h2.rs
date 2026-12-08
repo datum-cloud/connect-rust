@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use datum_connect::Transport;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -20,14 +19,8 @@ use super::{Ctl, Shared, admitted_response};
 pub(crate) async fn serve(
     shared: Arc<Shared>,
     addr: SocketAddr,
-    cert: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
+    tls: rustls::ServerConfig,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
-    let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .map_err(std::io::Error::other)?;
-    tls.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;

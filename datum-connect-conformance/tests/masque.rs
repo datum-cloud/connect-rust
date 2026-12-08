@@ -101,6 +101,27 @@ async fn masque_03_assigned_and_forwards_over_h2() {
     forwards_both_ways(HttpMode::H2, Transport::H2).await;
 }
 
+// Not a contract scenario. The provider accepts only X25519MLKEM768, so the
+// tunnel comes up only if the client offers post-quantum key exchange.
+#[tokio::test]
+async fn post_quantum_key_exchange_on_both_transports() {
+    for (mode, transport) in [(HttpMode::H3, Transport::H3), (HttpMode::H2, Transport::H2)] {
+        let p = TestProvider::start(ProviderOptions {
+            post_quantum_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let cfg = masque_config(&p, mode);
+        let cred = Arc::new(Static::new(p.token()).unwrap());
+        let mut h = Harness::with(p, cfg, cred);
+        let up = h.wait(State::Up).await;
+        assert_eq!(up.path.unwrap().transport, transport);
+        assert_eq!(h.provider.admitted(), vec![transport]);
+        h.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn masque_04_refusals_map_to_errors() {
     // (status, contract header, expected kind, transports tried)

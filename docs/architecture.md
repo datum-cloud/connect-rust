@@ -626,7 +626,7 @@ The release workflow runs by hand for an existing tag and draft release. The tag
 
 On a pull request that touches the library or the workflow, it builds and tests the archives and publishes nothing.
 
-The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to iOS and Android without CMake or a C toolchain for the target.
+The crypto provider is `aws-lc-rs`, not `ring`, because `ring` has no ML-KEM and rustls deprecates its `ring` provider for that reason. With `aws-lc-rs` the client offers `X25519MLKEM768` first and sends an `X25519` share in the same ClientHello, so a provider without ML-KEM completes the handshake without a retry. `aws-lc-sys` builds with `cc`, not CMake, and needs a C compiler for the target, as `ring` did: Xcode for iOS, the NDK for Android.
 
 ## Dependencies
 
@@ -636,7 +636,7 @@ The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to
 | `quinn` 0.11                                                       | QUIC                                         | pure Rust, rustls                                                                                                                      |
 | `h3`, `h3-quinn`                                                   | HTTP/3 Extended CONNECT                      | vendored from a pinned revision with local protocol fixes; the SDK integration is in `masque/h3.rs`. Datagrams go through quinn directly |
 | `h2` 0.4                                                           | HTTP/2 Extended CONNECT                      | the client checks the provider's `SETTINGS_ENABLE_CONNECT_PROTOCOL`                                                                    |
-| `rustls` 0.23 (`ring`), `tokio-rustls`, `rustls-platform-verifier` | TLS 1.3, platform trust                      |                                                                                                                                        |
+| `rustls` 0.23 (`aws-lc-rs`), `tokio-rustls`, `rustls-platform-verifier` | TLS 1.3, platform trust                 | post-quantum key exchange                                                                                                              |
 | `http`, `bytes`                                                    | request types, buffers                       |                                                                                                                                        |
 | `ipnet`                                                            | IPv6 prefixes                                |                                                                                                                                        |
 | `tun-rs`                                                           | TUN and descriptor devices                   | feature `tun`                                                                                                                          |
@@ -650,7 +650,7 @@ The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to
 Each dependency is checked for maintenance and license when it is added, and pinned in `Cargo.lock`, which is committed. `cargo deny` enforces the policy in `deny.toml`:
 
 - Licenses: Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0 and Zlib. Anything else fails the check.
-- Bans: `aws-lc-rs`, `aws-lc-sys` and `openssl-sys`, because the TLS provider is `ring`; and wildcard version requirements.
+- Bans: `openssl-sys`, because the TLS provider is `aws-lc-rs`; and wildcard version requirements.
 - Sources: crates.io, and the `h3` repository for the pinned commit. Yanked crates fail the check.
 
 `NOTICE` lists the third-party crates the C library includes, with their licenses. `cargo-about` generates it, and CI fails when it is stale.

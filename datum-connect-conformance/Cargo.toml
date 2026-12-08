@@ -20,8 +20,8 @@ h3.workspace = true
 h3-quinn.workspace = true
 http.workspace = true
 ipnet.workspace = true
-quinn = "0.11"
-rcgen = "0.14"
+quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

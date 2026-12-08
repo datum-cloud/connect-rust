@@ -27,11 +27,10 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    # TLS uses ring: it cross-compiles to iOS and Android without CMake or
-    # a C toolchain for the target.
-    { crate = "aws-lc-rs", reason = "the SDK's TLS provider is ring" },
-    { crate = "aws-lc-sys", reason = "the SDK's TLS provider is ring" },
-    { crate = "openssl-sys", reason = "the SDK's TLS provider is ring" },
+    # TLS uses aws-lc-rs, the rustls provider with post-quantum key exchange.
+    # ring stays unbanned: quinn-proto needs it for wasm32-unknown-unknown,
+    # which the SDK never builds.
+    { crate = "openssl-sys", reason = "the SDK's TLS provider is aws-lc-rs" },
 ]
 
 [sources]

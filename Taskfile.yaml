@@ -13,7 +13,7 @@ vars:
   # Libraries the static C library needs from the system.
   STATIC_LIBS: '{{if eq OS "darwin"}}-framework Security -framework CoreFoundation -framework SystemConfiguration -lc++ -liconv{{else}}-lpthread -ldl -lm{{end}}'
   SHARED_LIB: '{{if eq OS "darwin"}}libdatum_connect.dylib{{else}}libdatum_connect.so{{end}}'
-  # Targets the libraries must compile for from a Linux host. ring compiles
+  # Targets the libraries must compile for from a Linux host. aws-lc compiles
   # C for the target, so other targets need that target's sysroot: CI
   # builds them on native runners (Linux arm64, macOS, Windows), on macOS
   # (iOS, `task build:ios`) and with the NDK (Android, `task build:android`).
@@ -277,7 +277,7 @@ tasks:
     desc: Check cross-compilation
     cmds:
       - rustup target add {{.CROSS_TARGETS}}
-      # ring compiles C for the target. Without a cross gcc such as
+      # aws-lc compiles C for the target. Without a cross gcc such as
       # x86_64-linux-musl-gcc on PATH, clang does it; set TARGET_CC to use
       # another compiler.
       - for: { var: CROSS_TARGETS }

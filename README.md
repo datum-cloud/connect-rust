@@ -148,7 +148,7 @@ On Linux the C library can also apply a network: `datum_connect_network_apply(if
 - **TUN.** Creating an interface needs privileges (`CAP_NET_ADMIN` on Linux, root on macOS); without them `Device::tun` fails with a device error. `Device::from_fd` duplicates the descriptor, and sets it non-blocking, which affects the caller's copy too.
 - **Applying the network.** `netconfig::apply` and the C library's `datum_connect_network_apply` work on Linux and need `CAP_NET_ADMIN`; without it they fail with a device error. On other platforms they report unsupported and change nothing. They add each route beside any route another interface has to the same destination, never in its place. So when the network routes `::/0` and the host has its own default route with the same metric, both stay, and the kernel may not prefer the tunnel's. Recreate a persistent TUN interface on upgrade or clean up its legacy SDK addresses and routes explicitly, since reconciliation preserves untagged entries.
 - **Forking.** The C library runs on its own threads, started on first use. A process that forks must create clients only in the child.
-- **TLS** uses `ring`, so the libraries cross-compile without CMake. `cargo deny` rejects `aws-lc` and OpenSSL.
+- **TLS** uses `aws-lc-rs` and offers the post-quantum `X25519MLKEM768` key exchange first, with `X25519` alongside for providers without it. Building the libraries needs a C compiler for the target, not CMake. `cargo deny` rejects OpenSSL.
 
 ## Development
 
