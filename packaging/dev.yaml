@@ -1,0 +1,49 @@
+# nFPM config for the development package: what a program needs to build
+# against libdatum_connect. packaging/build.sh sets the variables, once per
+# format. It depends on the runtime package of exactly the same version.
+name: ${PKG_NAME}
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+release: ${PKG_RELEASE}
+version_schema: none
+section: libdevel
+priority: optional
+maintainer: Datum Cloud, Inc. <support@datum.net>
+vendor: Datum Cloud, Inc.
+homepage: https://github.com/datum-cloud/connect-rust
+license: Apache-2.0
+description: |-
+  Datum Connect SDK C library (development files)
+  libdatum_connect connects an application or a device to a Datum Galactic
+  VPC through a MASQUE CONNECT-IP tunnel. This package holds the header,
+  the static library, the link to the shared library and a pkg-config
+  file.
+
+depends:
+  - ${RUNTIME_DEPENDS}
+
+contents:
+  - src: ${SONAME}
+    dst: ${LIBDIR}/libdatum_connect.so
+    type: symlink
+  - src: ${SDK_ROOT}/lib/libdatum_connect.a
+    dst: ${LIBDIR}/libdatum_connect.a
+    file_info:
+      mode: 0644
+  - src: ${SDK_ROOT}/include/datum_connect.h
+    dst: /usr/include/datum_connect.h
+    file_info:
+      mode: 0644
+  - src: ${PC_FILE}
+    dst: ${LIBDIR}/pkgconfig/datum_connect.pc
+    file_info:
+      mode: 0644
+  - src: ${SDK_ROOT}/LICENSE
+    dst: /usr/share/doc/${PKG_NAME}/LICENSE
+    file_info:
+      mode: 0644
+  - src: ${SDK_ROOT}/NOTICE
+    dst: /usr/share/doc/${PKG_NAME}/NOTICE
+    file_info:
+      mode: 0644
