@@ -541,6 +541,109 @@ fn null_arguments_are_rejected() {
     assert!(client.is_null() && dev.is_null() && src.is_null());
 }
 
+/// Asserts that a call failed on the NULL out-parameter `what`.
+#[track_caller]
+fn rejected(what: &str, s: datum_connect_status) {
+    assert_eq!(s, DATUM_CONNECT_ERR_NULL, "{what}");
+    assert_eq!(last_error(), format!("{what} is NULL"));
+}
+
+#[test]
+fn handle_constructors_reject_a_null_destination() {
+    // SAFETY: live strings and functions, and NULL out-parameters, which
+    // each must reject.
+    unsafe {
+        rejected("out_config", datum_connect_config_new(null_mut()));
+        rejected(
+            "out_source",
+            datum_connect_credential_static(c"t".as_ptr(), 1, null_mut()),
+        );
+        rejected(
+            "out_source",
+            datum_connect_credential_file(c"/x".as_ptr(), 2, null_mut()),
+        );
+        rejected(
+            "out_source",
+            datum_connect_credential_env(c"X".as_ptr(), 1, null_mut()),
+        );
+        rejected(
+            "out_source",
+            datum_connect_credential_grant_file(c"/x".as_ptr(), 2, null_mut()),
+        );
+        rejected(
+            "out_source",
+            datum_connect_credential_grant_env(c"X".as_ptr(), 1, null_mut()),
+        );
+        rejected(
+            "out_source",
+            datum_connect_credential_callback(Some(refuse_credential), null_mut(), null_mut()),
+        );
+        rejected(
+            "out_device",
+            datum_connect_device_packets_new(Some(drop_packet), null_mut(), 1, null_mut()),
+        );
+        // Checked before the TUN interface is created, so this holds with
+        // or without the privileges to create one.
+        rejected(
+            "out_device",
+            datum_connect_device_tun_create(null(), 0, 1280, null_mut()),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn device_from_fd_checks_the_destination_before_the_descriptor() {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open("/dev/null").unwrap();
+    // SAFETY: an open descriptor and a NULL out-parameter, which must be
+    // rejected before the descriptor is duplicated.
+    rejected("out_device", unsafe {
+        datum_connect_device_from_fd(f.as_raw_fd(), null_mut())
+    });
+}
+
+#[test]
+fn network_outputs_reject_a_null_destination() {
+    let mut up = plain(State::Up);
+    up.network = Some(Network::new(
+        "2001:db8:1::/96".parse().unwrap(),
+        "2001:db8:1::1".parse().unwrap(),
+        Vec::new(),
+    ));
+    let e = event(up);
+    // SAFETY: a live event and a NULL out-parameter.
+    rejected("out_network", unsafe {
+        datum_connect_event_network(&e, null_mut())
+    });
+}
+
+/// A credential source that records being dropped.
+struct DropFlag(std::sync::Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl sdk::credential::CredentialSource for DropFlag {
+    fn credential(
+        &self,
+    ) -> sdk::credential::BoxFuture<'_, Result<sdk::credential::BearerToken, Error>> {
+        unreachable!("never asked")
+    }
+}
+
+#[test]
+fn a_null_destination_drops_the_credential_source() {
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    // SAFETY: a NULL out-parameter, which must be rejected.
+    let r = unsafe { new_source(null_mut(), DropFlag(dropped.clone())) };
+    assert_eq!(r.unwrap_err().status, DATUM_CONNECT_ERR_NULL);
+    assert!(dropped.load(Ordering::SeqCst), "the source leaked");
+}
+
 #[test]
 fn free_ignores_null() {
     // SAFETY: NULL, which every _free ignores.

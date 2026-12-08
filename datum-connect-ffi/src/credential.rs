@@ -12,7 +12,7 @@ use sdk::{Error, ErrorKind};
 use tokio::sync::oneshot;
 
 use crate::base::datum_connect_status::{self, *};
-use crate::util::{Fail, R, UserData, block_on, copy_out, free, guard, out, str_in};
+use crate::util::{Fail, R, UserData, block_on, copy_out, free, guard, out_handle, str_in};
 
 /// Where a client gets its credential. `datum_connect_client_new` keeps its
 /// own reference; free it with `datum_connect_credential_source_free`
@@ -21,13 +21,14 @@ pub struct datum_connect_credential_source {
     pub(crate) inner: Arc<dyn CredentialSource>,
 }
 
-unsafe fn new_source(
+/// Writes a new source through `out_source`. A NULL `out_source` drops `s`.
+pub(crate) unsafe fn new_source(
     out_source: *mut *mut datum_connect_credential_source,
     s: impl CredentialSource + 'static,
 ) -> R {
-    let b = Box::new(datum_connect_credential_source { inner: Arc::new(s) });
+    let src = datum_connect_credential_source { inner: Arc::new(s) };
     // SAFETY: out-parameter contract.
-    unsafe { out(out_source, Box::into_raw(b), "out_source") }
+    unsafe { out_handle(out_source, src, "out_source") }
 }
 
 /// A fixed token. An empty token is `DATUM_CONNECT_ERR_INVALID_CONFIG`.

@@ -12,7 +12,7 @@ use sdk::Backoff;
 use sdk::masque::{self, HttpMode};
 
 use crate::base::datum_connect_status::{self, *};
-use crate::util::{Fail, R, bytes_in, free, guard, handle, lock, out, str_in};
+use crate::util::{Fail, R, bytes_in, free, guard, handle, lock, out_handle, str_in};
 
 /// Which HTTP versions the tunnel uses.
 #[repr(u32)]
@@ -38,11 +38,11 @@ pub unsafe extern "C" fn datum_connect_config_new(
     out_config: *mut *mut datum_connect_config,
 ) -> datum_connect_status {
     guard(|| {
-        let cfg = Box::new(datum_connect_config {
+        let cfg = datum_connect_config {
             inner: Mutex::new((masque::Config::new("", ""), Backoff::default())),
-        });
+        };
         // SAFETY: out-parameter contract.
-        unsafe { out(out_config, Box::into_raw(cfg), "out_config") }
+        unsafe { out_handle(out_config, cfg, "out_config") }
     })
 }
 

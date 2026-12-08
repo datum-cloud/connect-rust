@@ -75,6 +75,11 @@ tasks:
     cmds:
       - cargo build --locked --workspace
 
+  doc:
+    desc: Build the API documentation
+    cmds:
+      - cargo doc --locked --workspace --all-features --no-deps
+
   clean:
     desc: Remove build output
     cmds:
@@ -376,6 +381,7 @@ tasks:
     cmds:
       - task: fmt:check
       - task: lint
+      - task: doc
       - task: header:check
       - task: notice:check
       - task: test

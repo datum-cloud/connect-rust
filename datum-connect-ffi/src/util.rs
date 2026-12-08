@@ -150,6 +150,24 @@ pub(crate) unsafe fn out<T>(p: *mut T, v: T, what: &str) -> R {
     Ok(())
 }
 
+/// Fails when a required out-parameter is NULL. A constructor that opens
+/// something calls it first, so a NULL destination leaves nothing open.
+pub(crate) fn out_required<T>(p: *mut T, what: &str) -> R {
+    if p.is_null() {
+        return Err(null(what));
+    }
+    Ok(())
+}
+
+/// Moves `v` into a new handle written through an out-parameter. Rust owns
+/// `v` until the write: a NULL `p` drops it here, so nothing leaks.
+pub(crate) unsafe fn out_handle<T>(p: *mut *mut T, v: T, what: &str) -> R {
+    out_required(p, what)?;
+    // SAFETY: the caller passes a writable pointer, checked not NULL.
+    unsafe { p.write(Box::into_raw(Box::new(v))) };
+    Ok(())
+}
+
 /// Writes `v` through an out-parameter the caller may leave NULL.
 pub(crate) unsafe fn out_opt<T>(p: *mut T, v: T) {
     if !p.is_null() {

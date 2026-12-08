@@ -251,7 +251,10 @@ pub(crate) async fn read_capsules(
                         changed
                     });
                     if had && prefix.is_none() {
-                        return Error::transient("masque: provider withdrew the IPv6 assignment");
+                        return Error::new(
+                            ErrorKind::NoAssignment,
+                            "masque: provider withdrew the IPv6 assignment",
+                        );
                     }
                 }
                 capsule::ROUTE_ADVERTISEMENT => {
@@ -303,18 +306,7 @@ pub(crate) async fn await_network(
         };
         match first {
             Some(why) => Err(why),
-            // The capsule reader drops the assignment as it returns, just
-            // before it records why the session ended. The reason says
-            // more than the closed channel does.
-            None => {
-                let why =
-                    tokio::time::timeout(Duration::from_secs(1), ended.wait_for(|e| e.is_some()))
-                        .await;
-                Err(match why {
-                    Ok(e) => ended_error(e),
-                    Err(_) => Error::transient("masque: session ended"),
-                })
-            }
+            None => Err(end_reason(ended).await),
         }
     };
     match tokio::time::timeout(timers.assignment_wait, assigned).await {
@@ -330,12 +322,33 @@ pub(crate) async fn await_network(
         Ok(r) => r?,
     }
     // A network without routes is valid, so the grace only bounds the wait.
-    let _ = tokio::time::timeout(
-        timers.route_grace,
-        assignment.wait_for(|a| a.ranges.is_some()),
-    )
+    // The session may end during it: then it must not come up, and its
+    // reason decides what happens next.
+    let _ = tokio::time::timeout(timers.route_grace, async {
+        tokio::select! {
+            _ = async { assignment.wait_for(|a| a.ranges.is_some()).await.is_ok() } => {}
+            // Without a sender the end signal can't fire, so it must not
+            // cut the grace short.
+            closed = async { ended.wait_for(|e| e.is_some()).await.is_err() } => if closed {
+                std::future::pending::<()>().await;
+            },
+        }
+    })
     .await;
+    if ended.borrow().is_some() || assignment.has_changed().is_err() {
+        return Err(end_reason(ended).await);
+    }
     Ok(())
+}
+
+/// Why a session ended. The capsule reader drops the assignment as it
+/// returns, just before it records why the session ended, so this waits a
+/// moment for the reason, which says more than the closed channel does.
+async fn end_reason(ended: &mut watch::Receiver<Option<Error>>) -> Error {
+    match tokio::time::timeout(Duration::from_secs(1), ended.wait_for(|e| e.is_some())).await {
+        Ok(e) => ended_error(e),
+        Err(_) => Error::transient("masque: session ended"),
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +440,7 @@ mod tests {
         )
         .await;
         assert!(err.to_string().contains("withdrew"));
+        assert_eq!(err.kind(), &ErrorKind::NoAssignment);
         assert_eq!(a.prefix, None);
     }
 
@@ -448,6 +462,59 @@ mod tests {
         // A reset after the capsule loses the reason.
         let (err, _, _) = run(vec![capsule(SESSION_END, &[1])], false).await;
         assert_eq!(err.session_end_reason(), None);
+    }
+
+    fn timers() -> Timers {
+        Timers {
+            route_grace: Duration::from_secs(2),
+            ..Timers::default()
+        }
+    }
+
+    fn prefixed() -> Assignment {
+        Assignment {
+            prefix: Some("2001:db8:1::/96".parse().unwrap()),
+            ranges: None,
+        }
+    }
+
+    // A session that ends between its prefix and its routes fails with its
+    // reason, whether the capsule reader stopped first (as it does) or the
+    // reason came while the assignment channel was still open.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_during_route_wait_keeps_its_reason() {
+        for close_first in [true, false] {
+            let (tx, mut rx) = watch::channel(prefixed());
+            let (end, mut ended) = EndSignal::new();
+            let script = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let keep = (!close_first).then_some(tx);
+                // The reader records the reason a moment after it stops.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                end.end(Error::session_ended(2));
+                // Hold the sender until the wait has seen the end.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(keep);
+            });
+            let err = await_network(&mut rx, &mut ended, &timers())
+                .await
+                .unwrap_err();
+            assert_eq!(err.session_end_reason(), Some(2), "{close_first}: {err}");
+            assert_eq!(err.kind(), &ErrorKind::CredentialRefused, "{close_first}");
+            script.abort();
+        }
+    }
+
+    // A live session that reaches the route deadline comes up without
+    // routes.
+    #[tokio::test(start_paused = true)]
+    async fn live_session_comes_up_without_routes_at_the_deadline() {
+        let (_tx, mut rx) = watch::channel(prefixed());
+        let (_end, mut ended) = EndSignal::new();
+        let t = tokio::time::Instant::now();
+        await_network(&mut rx, &mut ended, &timers()).await.unwrap();
+        assert_eq!(t.elapsed(), Duration::from_secs(2));
+        assert_eq!(rx.borrow().network().unwrap().routes, vec![]);
     }
 
     #[tokio::test]
