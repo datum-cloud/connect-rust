@@ -41,7 +41,7 @@ env:
   CARGO_TERM_COLOR: always
   TAG: ${{ inputs.tag || 'preview' }}
   # The newest glibc a Linux archive may need: that of the Ubuntu 22.04
-  # runners it is built on. The README states this floor.
+  # runners it is built on. datum-connect-ffi/README.md states this floor.
   GLIBC_FLOOR: '2.35'
 
 jobs:
@@ -157,7 +157,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.commit }}
-      # Alpine 3.23 has musl 1.2.5, the floor the README states (as 3.22
+      # Alpine 3.23 has musl 1.2.5, the floor datum-connect-ffi/README.md
+      # states (as 3.22
       # does), and the first rustup that installs the toolchain
       # rust-toolchain.toml names.
       - name: Set up Alpine
