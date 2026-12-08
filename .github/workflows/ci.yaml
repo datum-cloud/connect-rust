@@ -51,9 +51,9 @@ jobs:
           node-version: 26
 
       # The same checks as a local `task ci`: rustfmt, clippy with every
-      # feature and with none, the header and NOTICE drift checks, unit and
-      # conformance tests, the C, Python and Node.js smoke tests, the fuzz
-      # targets' build, cargo deny and cargo audit.
+      # feature and with none, the rustdoc build, the header and NOTICE
+      # drift checks, unit and conformance tests, the C, Python and Node.js
+      # smoke tests, the fuzz targets' build, cargo deny and cargo audit.
       - name: Run checks
         run: task ci
 
