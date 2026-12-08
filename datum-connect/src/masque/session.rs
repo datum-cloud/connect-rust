@@ -323,8 +323,12 @@ pub(crate) async fn await_network(
     // reason decides what happens next.
     let _ = tokio::time::timeout(timers.route_grace, async {
         tokio::select! {
-            _ = assignment.wait_for(|a| a.ranges.is_some()) => {}
-            _ = ended.wait_for(|e| e.is_some()) => {}
+            _ = async { assignment.wait_for(|a| a.ranges.is_some()).await.is_ok() } => {}
+            // Without a sender the end signal can't fire, so it must not
+            // cut the grace short.
+            closed = async { ended.wait_for(|e| e.is_some()).await.is_err() } => if closed {
+                std::future::pending::<()>().await;
+            },
         }
     })
     .await;
@@ -481,6 +485,8 @@ mod tests {
             let script = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let keep = (!close_first).then_some(tx);
+                // The reader records the reason a moment after it stops.
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 end.end(Error::session_ended(2));
                 // Hold the sender until the wait has seen the end.
                 tokio::time::sleep(Duration::from_secs(10)).await;
