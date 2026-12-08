@@ -17,6 +17,10 @@ publish = false
 # with the datum-connect crate's.
 name = "datum_connect"
 crate-type = ["cdylib", "staticlib"]
+# Its rustdoc would also go to target/doc/datum_connect, the SDK's path, so
+# `cargo doc --workspace` would fail. The C API is documented in
+# include/datum_connect.h.
+doc = false
 
 [features]
 default = ["tun", "netconfig"]
