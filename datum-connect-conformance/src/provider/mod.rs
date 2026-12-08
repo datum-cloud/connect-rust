@@ -159,6 +159,10 @@ struct State {
     requests: Vec<RequestRecord>,
     received: Vec<Vec<u8>>,
     current: Option<Current>,
+    /// Whether admitting a session leaves the open one up.
+    keep_previous: bool,
+    /// Sessions left up when a newer one was admitted, oldest first.
+    previous: Vec<Current>,
     next_id: u64,
     handler: Handler,
 }
@@ -246,18 +250,23 @@ impl Shared {
         });
         decision?;
         let client_id = header("galactic-client-id");
-        if let Some(old) = s.current.take() {
-            // The provider keeps one session per connector. It says why it
-            // ends the old one, on the sessions that have the capsule.
-            let reason = if client_id.is_some() && old.client_id == client_id {
-                SESSION_END_NEWER_SESSION
-            } else {
-                SESSION_END_REPLACED
-            };
-            let _ = old.ctl.send(Ctl::End {
-                session_end: old.session_end.then(|| wire::varint(reason)),
-                reset: false,
-            });
+        let keep = s.keep_previous;
+        match s.current.take() {
+            Some(old) if keep => s.previous.push(old),
+            Some(old) => {
+                // The provider keeps one session per connector. It says why
+                // it ends the old one, on the sessions that have the capsule.
+                let reason = if client_id.is_some() && old.client_id == client_id {
+                    SESSION_END_NEWER_SESSION
+                } else {
+                    SESSION_END_REPLACED
+                };
+                let _ = old.ctl.send(Ctl::End {
+                    session_end: old.session_end.then(|| wire::varint(reason)),
+                    reset: false,
+                });
+            }
+            None => {}
         }
         let (tx, rx) = mpsc::unbounded_channel();
         s.next_id += 1;
@@ -324,11 +333,15 @@ impl Shared {
         Ok(())
     }
 
-    /// Forgets a session that ended, unless another replaced it.
+    /// Forgets a session that ended, unless another replaced it. When the
+    /// open session ends, the newest session it left up is the open one
+    /// again.
     pub(crate) fn session_closed(&self, id: u64) {
         let mut s = self.state();
         if s.current.as_ref().is_some_and(|c| c.id == id) {
-            s.current = None;
+            s.current = s.previous.pop();
+        } else {
+            s.previous.retain(|c| c.id != id);
         }
     }
 
@@ -426,6 +439,8 @@ impl TestProvider {
                 requests: Vec::new(),
                 received: Vec::new(),
                 current: None,
+                keep_previous: false,
+                previous: Vec::new(),
                 next_id: 0,
                 handler: Arc::new(wire::echo),
             }),
@@ -501,6 +516,14 @@ impl TestProvider {
     /// headers; `None` stops refusing.
     pub fn refuse(&self, refusal: Option<(u16, Vec<(String, String)>)>) {
         self.shared.state().refusal = refusal;
+    }
+
+    /// Whether admitting a session from now on leaves the open one up, as a
+    /// provider would that has not yet ended it. The client then decides
+    /// which session to keep: when the newer one ends, the older one is the
+    /// open session again.
+    pub fn set_keep_previous(&self, keep: bool) {
+        self.shared.state().keep_previous = keep;
     }
 
     /// Whether later sessions get an assignment and routes when admitted.
