@@ -286,6 +286,11 @@ tasks:
   build:ios:
     desc: Build the C library for iOS
     platforms: [darwin]
+    # rustc and the C compiler that builds aws-lc must target the same iOS
+    # version. Left unset, rustc links for iOS 10 and the C compiler builds
+    # for the SDK's own version, whose objects need symbols iOS 10 lacks.
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '{{.IPHONEOS_DEPLOYMENT_TARGET | default "13.0"}}'
     cmds:
       - rustup target add {{.IOS_TARGETS}}
       - for: { var: IOS_TARGETS }
