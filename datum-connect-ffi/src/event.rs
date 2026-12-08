@@ -12,7 +12,8 @@ use sdk::{ErrorKind, Event, Network, State, Stats, Transport};
 
 use crate::base::datum_connect_status::{self, *};
 use crate::util::{
-    Fail, R, copy_out, free, guard, handle, out, out_opt, shield, status_of, struct_size,
+    Fail, R, copy_out, free, guard, handle, out, out_handle, out_opt, shield, status_of,
+    struct_size,
 };
 
 /// The client's states, as the contract names them.
@@ -162,6 +163,7 @@ pub struct datum_connect_network {
     pub(crate) network: Network,
 }
 
+#[cfg(test)]
 pub(crate) fn new_network(n: Network) -> *mut datum_connect_network {
     Box::into_raw(Box::new(datum_connect_network { network: n }))
 }
@@ -292,7 +294,13 @@ pub unsafe extern "C" fn datum_connect_event_network(
                 Fail::new(DATUM_CONNECT_ERR_NOT_FOUND, "the event has no network")
             })?;
         // SAFETY: out-parameter contract.
-        unsafe { out(out_network, new_network(n), "out_network") }
+        unsafe {
+            out_handle(
+                out_network,
+                datum_connect_network { network: n },
+                "out_network",
+            )
+        }
     })
 }
 

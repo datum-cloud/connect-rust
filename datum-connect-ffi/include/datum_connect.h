@@ -10,6 +10,9 @@
  * - Functions that can fail return a datum_connect_status and write results
  *   through out-parameters. On failure, datum_connect_last_error_message
  *   gives the calling thread's error message.
+ * - A required out-parameter that is NULL gives DATUM_CONNECT_ERR_NULL. A
+ *   function that returns a new handle then leaves nothing to free and
+ *   nothing open: a device constructor checks before it opens anything.
  * - Strings in are UTF-8 with an explicit length and need no terminating NUL.
  *   Strings out are UTF-8, copied, NUL-terminated, into the caller's buffer.
  *   A buffer too small gets as much as fits, still NUL-terminated, with
