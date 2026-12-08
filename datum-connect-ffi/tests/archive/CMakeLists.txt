@@ -7,14 +7,12 @@
 #   cmake -S . -B build -DSDK_ROOT=<unpacked archive>
 #   cmake --build build && ctest --test-dir build
 #
-# SDK_ROOT          The unpacked archive: it holds include/ and lib/.
-# SDK_VERSION       Optional. The version the library must report.
-# STATIC_LIBS       The system libraries the static library needs, as one
-#                   string of linker arguments. Defaults to the usual set
-#                   on Linux and macOS.
-# STATIC_LIBS_FILE  A file holding that string, in place of STATIC_LIBS.
-#                   The release workflow writes it from what rustc reports
-#                   (--print native-static-libs). Required on Windows.
+# SDK_ROOT     The unpacked archive: it holds include/ and lib/.
+# SDK_VERSION  Optional. The version the library must report.
+#
+# Everything else comes from the archive, as it would for a user. The
+# static library is linked with the system libraries listed in
+# lib/datum_connect-static-libs.txt, one line of linker arguments.
 
 cmake_minimum_required(VERSION 3.16)
 project(archive_consumer C)
@@ -24,19 +22,16 @@ if(NOT SDK_ROOT)
   message(FATAL_ERROR "Set SDK_ROOT to an unpacked libdatum_connect archive")
 endif()
 
-if(STATIC_LIBS_FILE)
-  file(STRINGS "${STATIC_LIBS_FILE}" STATIC_LIBS LIMIT_COUNT 1)
-elseif(NOT DEFINED STATIC_LIBS)
-  if(WIN32)
-    message(FATAL_ERROR "Set STATIC_LIBS or STATIC_LIBS_FILE: the system libraries the static library needs")
-  elseif(APPLE)
-    set(STATIC_LIBS "-framework Security -framework CoreFoundation -framework SystemConfiguration -lc++ -liconv")
-  else()
-    set(STATIC_LIBS "-lpthread -ldl -lm")
-  endif()
+set(static_libs_file "${SDK_ROOT}/lib/datum_connect-static-libs.txt")
+if(NOT EXISTS "${static_libs_file}")
+  message(FATAL_ERROR "The archive has no ${static_libs_file}: the system libraries the static library needs")
+endif()
+file(STRINGS "${static_libs_file}" static_libs_line LIMIT_COUNT 1)
+if(NOT static_libs_line)
+  message(FATAL_ERROR "${static_libs_file} is empty")
 endif()
 # One list item per library, keeping "-framework <name>" together.
-string(REGEX MATCHALL "-framework +[^ ]+|[^ ]+" static_libs "${STATIC_LIBS}")
+string(REGEX MATCHALL "-framework +[^ ]+|[^ ]+" static_libs "${static_libs_line}")
 
 if(WIN32)
   set(shared_lib "${SDK_ROOT}/lib/datum_connect.dll.lib")
