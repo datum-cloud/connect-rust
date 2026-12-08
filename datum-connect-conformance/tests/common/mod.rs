@@ -100,17 +100,36 @@ impl Harness {
         Self::with_backoff(provider, masque, credential, backoff())
     }
 
+    /// Like [`Harness::new`], with a device that queues at most `capacity`
+    /// packets each way.
+    pub async fn with_queue(transport: HttpMode, capacity: usize) -> Harness {
+        let p = provider().await;
+        let cred = Arc::new(Static::new(p.token()).unwrap());
+        let cfg = masque_config(&p, transport);
+        Self::start(p, cfg, cred, backoff(), capacity)
+    }
+
     pub fn with_backoff(
         provider: TestProvider,
         masque: masque::Config,
         credential: Arc<dyn CredentialSource>,
         backoff: Backoff,
     ) -> Harness {
+        Self::start(provider, masque, credential, backoff, 64)
+    }
+
+    fn start(
+        provider: TestProvider,
+        masque: masque::Config,
+        credential: Arc<dyn CredentialSource>,
+        backoff: Backoff,
+        capacity: usize,
+    ) -> Harness {
         let client =
             Client::new(Config::new(masque, credential).with_backoff(backoff)).expect("client");
         client.set_stable_after(Duration::from_secs(60));
         let events = client.events();
-        let (dev, tx, rx) = Device::packets(64);
+        let (dev, tx, rx) = Device::packets(capacity);
         let c = client.clone();
         let run = Some(tokio::spawn(async move { c.run(dev).await }));
         Harness {
