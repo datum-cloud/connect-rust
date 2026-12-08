@@ -205,14 +205,12 @@ pub(crate) fn parse_address_assign(mut v: Bytes) -> Result<Vec<AssignedAddress>,
 
 /// Parses a ROUTE_ADVERTISEMENT capsule's value. Ranges that break the
 /// rules of RFC 9484, section 4.7.3 (a start above the end, or ranges out
-/// of order or overlapping), or that exceed [`assign::MAX_RANGES`] or
-/// [`assign::MAX_ROUTES`], make the capsule malformed.
+/// of order or overlapping), or whose IPv6 ranges split into more than
+/// [`assign::MAX_ROUTES`] prefixes, make the capsule malformed. The
+/// capsule limit bounds the number of ranges.
 pub(crate) fn parse_route_advertisement(mut v: Bytes) -> Result<Vec<AddressRange>, Malformed> {
     let mut out = Vec::new();
     while !v.is_empty() {
-        if out.len() == assign::MAX_RANGES {
-            return Err(Malformed("too many address ranges"));
-        }
         let start = take_addr(&mut v)?;
         // The end address carries no version byte of its own: it has the
         // start's version.
@@ -443,26 +441,64 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn route_advertisement_is_capped() {
-        let single = |i: u128| {
-            let ip = Ipv6Addr::from((0x2001_0db8u128 << 96) + 2 * i);
-            range_v6(ip, ip, 0)
-        };
-        let n = assign::MAX_RANGES as u128;
-        let at: Vec<u8> = (0..n).flat_map(single).collect();
-        assert_eq!(
-            parse_route_advertisement(Bytes::from(at)).unwrap().len(),
-            assign::MAX_RANGES
-        );
-        let over: Vec<u8> = (0..=n).flat_map(single).collect();
-        assert!((over.len() as u64) < MAX_CAPSULE);
-        assert_eq!(
-            parse_route_advertisement(Bytes::from(over)),
-            Err(Malformed("too many address ranges"))
-        );
+    /// A range of one IPv6 address, every other address from 2001:db8::,
+    /// so no two ranges touch.
+    fn single_v6(i: u128) -> Vec<u8> {
+        let ip = Ipv6Addr::from((0x2001_0db8u128 << 96) + 2 * i);
+        range_v6(ip, ip, 0)
+    }
 
-        // Few ranges that split into too many routes.
+    /// Reads one whole capsule from `wire`.
+    fn decode(wire: &[u8]) -> Result<Option<(u64, Bytes)>, Malformed> {
+        let mut d = Decoder::default();
+        d.push(wire);
+        d.next()
+    }
+
+    // The contract limits a capsule to 64 KiB and sets no limit on the
+    // ranges in it. More than 256 ranges used to make the capsule
+    // malformed, so a provider that sent them made the client reconnect
+    // over and over.
+    #[test]
+    fn route_advertisement_ranges_fill_a_capsule() {
+        let parse = |v: Vec<u8>| parse_route_advertisement(Bytes::from(v)).map(|r| r.len());
+
+        assert_eq!(parse((0..257).flat_map(single_v6).collect()), Ok(257));
+
+        // As many IPv6 ranges as fit in a capsule, through the decoder.
+        let n = assign::MAX_V6_RANGES as u128;
+        let full: Vec<u8> = (0..n).flat_map(single_v6).collect();
+        assert!(full.len() as u64 <= MAX_CAPSULE);
+        assert!(full.len() as u64 + 34 > MAX_CAPSULE);
+        let (typ, value) = decode(&capsule(ROUTE_ADVERTISEMENT, &full))
+            .unwrap()
+            .unwrap();
+        assert_eq!(typ, ROUTE_ADVERTISEMENT);
+        assert_eq!(parse(value.to_vec()), Ok(assign::MAX_V6_RANGES));
+
+        // And as many IPv4 ranges.
+        let v4: Vec<u8> = (0..(MAX_CAPSULE / 10) as u32)
+            .flat_map(|i| {
+                let a = (0xc000_0000 + 2 * i).to_be_bytes();
+                range_v4(a, a, 0)
+            })
+            .collect();
+        assert!(v4.len() as u64 <= MAX_CAPSULE);
+        assert_eq!(parse(v4), Ok((MAX_CAPSULE / 10) as usize));
+
+        // One more IPv6 range makes the capsule too long.
+        let over: Vec<u8> = (0..=n).flat_map(single_v6).collect();
+        assert!(over.len() as u64 > MAX_CAPSULE);
+        assert_eq!(
+            decode(&capsule(ROUTE_ADVERTISEMENT, &over)),
+            Err(Malformed("capsule too long"))
+        );
+    }
+
+    #[test]
+    fn route_advertisement_routes_are_capped() {
+        // ::1 to ffff:…:fffe splits into 254 prefixes, the most one range
+        // can. Each copy has its own protocol, so they are in order.
         let worst = |p| {
             range_v6(
                 "::1".parse().unwrap(),
@@ -470,11 +506,26 @@ pub(crate) mod tests {
                 p,
             )
         };
-        let over: Vec<u8> = (0..=(assign::MAX_ROUTES / 254) as u8)
-            .flat_map(worst)
-            .collect();
+        let copies = assign::MAX_ROUTES / 254;
+        let rest = assign::MAX_ROUTES % 254;
+        // Single addresses after the copies make up the rest.
+        let advert = |singles: usize| -> Vec<u8> {
+            let mut v: Vec<u8> = (0..copies as u8).flat_map(worst).collect();
+            for i in 0..singles as u128 {
+                let mut r = single_v6(i);
+                *r.last_mut().unwrap() = copies as u8;
+                v.extend(r);
+            }
+            v
+        };
+        let at = advert(rest);
+        assert!(at.len() as u64 <= MAX_CAPSULE);
         assert_eq!(
-            parse_route_advertisement(Bytes::from(over)),
+            parse_route_advertisement(Bytes::from(at)).map(|r| r.len()),
+            Ok(copies + rest)
+        );
+        assert_eq!(
+            parse_route_advertisement(Bytes::from(advert(rest + 1))),
             Err(Malformed("address ranges split into too many routes"))
         );
     }

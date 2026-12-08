@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use ipnet::Ipv6Net;
 
-use super::capsule::{AddressRange, AssignedAddress, Malformed};
+use super::capsule::{AddressRange, AssignedAddress, MAX_CAPSULE, Malformed};
 use crate::network::{INNER_MTU, Network};
 
 /// Returns the first IPv6 prefix in an assignment, ignoring IPv4 ones.
@@ -41,16 +41,21 @@ pub(crate) fn build(prefix: Ipv6Net, ranges: &[AddressRange]) -> Network {
     }
 }
 
-/// The most address ranges one ROUTE_ADVERTISEMENT may carry, IPv4 ones
-/// included. The provider advertises a handful; a capsule at the 64 KiB
-/// limit could carry about 1900.
-pub(crate) const MAX_RANGES: usize = 256;
+/// The most IPv6 ranges a ROUTE_ADVERTISEMENT can carry. Each takes 34
+/// bytes (version, start, end, protocol), and a capsule is at most
+/// [`MAX_CAPSULE`] bytes. The capsule limit is the only bound on the number
+/// of ranges: IPv4 ones take 10 bytes each, so at most 6553 fit.
+pub(crate) const MAX_V6_RANGES: usize = (MAX_CAPSULE / 34) as usize;
 
 /// The most prefixes the IPv6 ranges of one ROUTE_ADVERTISEMENT may split
-/// into. One range splits into up to 254, and every packet is checked
-/// against each route, so this bounds the filter and the routes an
-/// application installs.
-pub(crate) const MAX_ROUTES: usize = 1024;
+/// into. It is above [`MAX_V6_RANGES`], so every advertisement that fits in
+/// a capsule and whose ranges are each one prefix is accepted. Only ranges
+/// that are not aligned prefixes, each of which can split into up to 254,
+/// can reach it. It bounds the work of building the routes and the routes
+/// an application installs.
+pub(crate) const MAX_ROUTES: usize = 4096;
+
+const _: () = assert!(MAX_ROUTES >= MAX_V6_RANGES);
 
 /// Checks a ROUTE_ADVERTISEMENT's ranges against RFC 9484, section 4.7.3,
 /// and this client's limits. Each range must start at or before its end.
@@ -60,9 +65,6 @@ pub(crate) const MAX_ROUTES: usize = 1024;
 /// for a protocol-0 range that overlaps another protocol's is not made:
 /// the protocol is dropped and overlapping routes merge.
 pub(crate) fn validate(ranges: &[AddressRange]) -> Result<(), Malformed> {
-    if ranges.len() > MAX_RANGES {
-        return Err(Malformed("too many address ranges"));
-    }
     let mut routes = 0usize;
     let mut prev: Option<&AddressRange> = None;
     for r in ranges {
@@ -324,14 +326,16 @@ mod tests {
             .collect()
     }
 
+    // Only the capsule limit bounds the number of ranges.
     #[test]
-    fn range_count_is_capped() {
-        assert_eq!(validate(&singles(MAX_RANGES)), Ok(()));
-        assert!(validate(&singles(MAX_RANGES + 1)).is_err());
-        // IPv4 ranges count too.
-        let v4: Vec<AddressRange> = (0..=MAX_RANGES as u32)
+    fn range_count_is_not_capped() {
+        let many = singles(MAX_V6_RANGES);
+        assert_eq!(validate(&many), Ok(()));
+        let nw = build("2001:db8::/96".parse().unwrap(), &many);
+        assert_eq!(nw.routes.len(), MAX_V6_RANGES);
+        let v4: Vec<AddressRange> = (0..6553u32)
             .map(|i| {
-                let ip = IpAddr::V4(std::net::Ipv4Addr::from(0xc000_0200 + 2 * i));
+                let ip = IpAddr::V4(std::net::Ipv4Addr::from(0xc000_0000 + 2 * i));
                 AddressRange {
                     start: ip,
                     end: ip,
@@ -339,7 +343,7 @@ mod tests {
                 }
             })
             .collect();
-        assert!(validate(&v4).is_err());
+        assert_eq!(validate(&v4), Ok(()));
     }
 
     #[test]
@@ -364,12 +368,17 @@ mod tests {
             254
         );
         let over: Vec<AddressRange> = (0..=fits as u8).map(worst).collect();
-        assert!(over.len() <= MAX_RANGES);
         assert!(validate(&over).is_err());
 
-        // Exactly at the cap.
-        let at = singles(MAX_RANGES);
-        assert!(build("2001:db8::/96".parse().unwrap(), &at).routes.len() <= MAX_ROUTES);
+        // Exactly at the cap, and one over.
+        assert_eq!(validate(&singles(MAX_ROUTES)), Ok(()));
+        assert_eq!(
+            build("2001:db8::/96".parse().unwrap(), &singles(MAX_ROUTES))
+                .routes
+                .len(),
+            MAX_ROUTES
+        );
+        assert!(validate(&singles(MAX_ROUTES + 1)).is_err());
     }
 
     #[test]

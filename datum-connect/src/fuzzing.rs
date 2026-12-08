@@ -70,8 +70,9 @@ fn parse(typ: u64, value: Bytes) {
 /// What every accepted ROUTE_ADVERTISEMENT satisfies: RFC 9484, section
 /// 4.7.3, and the client's limits.
 fn check_ranges(ranges: &[capsule::AddressRange]) {
+    // A range takes at least 10 bytes, and a capsule at most MAX_CAPSULE.
     assert!(
-        ranges.len() <= assign::MAX_RANGES,
+        ranges.len() as u64 <= capsule::MAX_CAPSULE / 10,
         "{} ranges accepted",
         ranges.len()
     );
