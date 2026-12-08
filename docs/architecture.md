@@ -357,6 +357,8 @@ A send, and a Packet Too Big on its way to the device, are futures the forward l
 
 On receive, datagrams of another stream or with a context ID other than 0 are skipped. A context 0 packet goes to the device if it is IPv6 and its destination is inside the assigned prefix. Otherwise it is dropped, and so is a packet the device refuses. These drops, like the send path's, are counted in `Stats::dropped` and never end the session. Only a device that is gone (a write that fails with `BrokenPipe`, as when every `PacketReceiver` is dropped) ends the tunnel, as a `Device` error.
 
+A device write can wait, for example while the application's queue is full. The receive side watches the session's end during that wait: an end stops it at once and drops the packet, so `replaced` and every other end are reported while the queue is still full. A new assignment during the wait drops the write, and the packet is checked again against the new prefix. The check and the write's poll run under the assignment's read lock, so a packet checked against an old prefix is never written once a new one is assigned, even when the queue drains at that moment.
+
 ### Fallback and moving back to HTTP/3
 
 A `Selector` (in `masque/tunnel.rs`) belongs to the MASQUE tunnel and lives as long as the client, because skipping HTTP/3 lasts across reconnects (MASQUE-06). It holds `skip_until` and the current move-back wait.
