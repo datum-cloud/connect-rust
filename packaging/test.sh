@@ -55,7 +55,7 @@ elif command -v rpm >/dev/null; then
   format=rpm
   runtime=$(pick 'libdatum_connect[0-9]*-*.rpm')
   dev=$(pick 'libdatum_connect-devel-*.rpm')
-  list() { rpm -qlp --nodigest --nosignature "$1" | grep -v '^(contains no files)$' | while read -r f; do echo "$f"; done; }
+  list() { rpm -qp --nodigest --nosignature --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$1" | awk '$1 !~ /^d/ { print $2 }'; }
   name() { rpm -qp --nodigest --nosignature --qf '%{NAME}\n' "$1"; }
   libdir=/usr/lib64
   dnf install -y -q cmake gcc make pkgconf-pkg-config >/dev/null
@@ -132,6 +132,9 @@ else
 fi
 cat "$work/runtime.files" "$work/dev.files" | while read -r f; do
   if [ -e "$f" ] || [ -L "$f" ]; then fail "$f is left after removing the packages"; fi
+done
+for d in "/usr/share/doc/$runtime_name" "/usr/share/doc/$dev_name"; do
+  if [ -e "$d" ]; then fail "$d is left after removing the packages"; fi
 done
 if ldconfig -p | grep -q "$soname"; then fail "ldconfig still lists $soname"; fi
 echo "Installed, built against, tested and removed $runtime_name and $dev_name"

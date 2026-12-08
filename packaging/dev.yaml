@@ -39,6 +39,11 @@ contents:
     dst: ${LIBDIR}/pkgconfig/datum_connect.pc
     file_info:
       mode: 0644
+  # Owned by the package, so removing it removes the directory too.
+  - dst: /usr/share/doc/${PKG_NAME}
+    type: dir
+    file_info:
+      mode: 0755
   - src: ${SDK_ROOT}/LICENSE
     dst: /usr/share/doc/${PKG_NAME}/LICENSE
     file_info:

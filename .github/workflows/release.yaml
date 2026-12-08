@@ -48,7 +48,8 @@ env:
   # runners it is built on. datum-connect-ffi/README.md states this floor.
   GLIBC_FLOOR: '2.35'
   # Builds the .deb and .rpm packages. The checksum is that of
-  # nfpm_<version>_Linux_x86_64.tar.gz in the release's checksums.txt.
+  # nfpm_<version>_Linux_x86_64.tar.gz in the release's checksums.txt:
+  # update it with the version.
   # renovate: datasource=github-releases depName=goreleaser/nfpm
   NFPM_VERSION: '2.49.0'
   NFPM_SHA256: '2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7'
