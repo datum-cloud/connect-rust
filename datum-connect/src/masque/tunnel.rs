@@ -512,8 +512,9 @@ impl Live {
 /// A device write can wait a long time, for example while the
 /// application's queue is full. The session's end is watched during that
 /// wait, and ends this side at once, dropping the packet. A new assignment
-/// during the wait also drops the write, and the packet is checked again
-/// against the new prefix.
+/// during the wait drops the write the next time it is polled, at the
+/// latest when the queue drains, and the packet is checked again against
+/// the new prefix.
 async fn receive(session: Arc<Session>, link: Arc<DeviceLink>, reporter: Arc<Reporter>) -> End {
     let mut burst = 0;
     // Its seen version belongs to the prefix the packet was checked against.
@@ -585,7 +586,9 @@ async fn deliver(
         // The read lock is held while the write is polled, so a new
         // assignment can't land between this check and the write taking
         // the packet. A write blocked on a full queue is polled again when
-        // the queue drains, and the check runs first.
+        // the queue drains, and the check runs first. A
+        // `packets_with_callback` function runs under this lock, which is
+        // one reason it must return quickly.
         let seen = checked.borrow();
         if seen.has_changed() {
             return Poll::Ready(None);
