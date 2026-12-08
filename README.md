@@ -24,13 +24,15 @@ The SDK connects an application or a device outside Datum's platform to a Galact
 
 ## Using it from Rust
 
-During pre-release, use Rust 1.88 or later and add the SDK from a local checkout:
+The crates are not on crates.io. Rust applications build the SDK from source, as a Git dependency pinned to a release tag, with Rust 1.88 or later:
 
 ```toml
 [dependencies]
-datum-connect = { path = "../connect-rust/datum-connect" }
+datum-connect = { git = "https://github.com/datum-cloud/connect-rust", tag = "v0.1.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
+
+Cargo fetches the patched HTTP/3 crates in [`third_party/hyperium-h3`](third_party/hyperium-h3) from the same tag. The archives attached to a release hold only the C library and are not used from Rust.
 
 Inside a Tokio async function returning `Result<(), datum_connect::Error>`:
 
