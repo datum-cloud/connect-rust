@@ -618,7 +618,7 @@ Every version is written down once: the toolchain the repository builds with in 
 The release workflow runs by hand for an existing tag and draft release. The tag must name the workflow commit and be reachable from `main`. Every target builds the commit verified by the first job. It:
 
 - refuses a tag that is not `v` and the crate version, and checks that `NOTICE` is current;
-- builds the glibc Linux archives on Ubuntu 22.04, the oldest hosted runner, and fails if the shared library needs a glibc newer than 2.35, the floor the README states;
+- builds the glibc Linux archives on Ubuntu 22.04, the oldest hosted runner, and fails if the shared library needs a glibc newer than 2.35, the floor `datum-connect-ffi/README.md` states;
 - builds the musl Linux archives in an Alpine 3.23 chroot (`jirutka/setup-alpine`) on a runner of the same architecture, so the shared library links against musl and Alpine's `libgcc_s` rather than the runner's glibc. Rust's musl targets link the C runtime statically by default, which rules out a shared library, so these builds set `-C target-feature=-crt-static`. The chroot runs steps with BusyBox sh, so the build job's scripts keep to POSIX sh;
 - packs the shared and static libraries, the header, `LICENSE` and `NOTICE` per target, with the Linux shared library under its SONAME and `libdatum_connect.so` as a link to it;
 - unpacks each archive and builds a C program against it with CMake (`datum-connect-ffi/tests/archive`), once with the shared library and once with the static one, linking the static one with the system libraries rustc reports;
