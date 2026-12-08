@@ -78,6 +78,18 @@ async fn events_for(h: &mut Harness, d: Duration) -> Vec<Event> {
     out
 }
 
+/// Waits for `down`, failing on an `up` or `fallback` before it.
+async fn down_without_up(h: &mut Harness, what: &str) -> Event {
+    loop {
+        let e = h.next_event().await;
+        match e.state {
+            State::Down => return e,
+            State::Up | State::Fallback => panic!("{what}: {} before down", e.state),
+            _ => {}
+        }
+    }
+}
+
 /// The move to HTTP/3 starts `h3_retry` (500ms) after the fallback; this
 /// gives it time to start and hang on an HTTP/3 the provider leaves
 /// unanswered.
@@ -217,6 +229,50 @@ async fn session_02_reason_2_refetches_the_credential() {
         // The credential was fetched once for the reason, and that one was
         // used after the wait: the source was not asked a third time.
         assert_eq!(calls.load(Ordering::SeqCst), 2, "{mode:?}");
+        h.stop().await;
+
+        // The same, when the session ends after its prefix and before its
+        // routes: the ended session is never announced.
+        let p = provider().await;
+        p.set_opening(true, false);
+        let (source, calls) = counting(vec![p.token(), "rotated".into()]);
+        let cfg = masque_config(&p, mode).with_test_timers(
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+        );
+        let mut h = Harness::with_backoff(
+            p,
+            cfg,
+            source,
+            Backoff::new(Duration::from_secs(1), Duration::from_secs(1)),
+        );
+        let p = &h.provider;
+        until("the session", || p.has_session()).await;
+        h.provider.set_opening(true, true);
+        h.provider.rotate_token("rotated");
+        let t = Instant::now();
+        assert!(h.provider.end_session_with(SESSION_END_CREDENTIAL));
+        let d = down_without_up(&mut h, &format!("{mode:?}")).await;
+        let err = d.error.unwrap();
+        assert_eq!(err.kind(), &ErrorKind::CredentialRefused, "{mode:?}: {err}");
+        let up = h.wait(State::Up).await;
+        assert!(!up.network.unwrap().routes.is_empty(), "{mode:?}");
+        assert!(
+            t.elapsed() >= Duration::from_millis(900),
+            "{mode:?}: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{mode:?}");
+        // Both sessions on the configured transport.
+        let want = if mode == HttpMode::H2 {
+            Transport::H2
+        } else {
+            Transport::H3
+        };
+        assert_eq!(h.provider.admitted(), vec![want; 2], "{mode:?}");
         h.stop().await;
     }
 }
@@ -655,6 +711,35 @@ async fn session_13_new_session_ending_with_reason_2_abandons_the_move() {
     assert_eq!(d.error.unwrap().kind(), &ErrorKind::CredentialRefused);
     // As reason 2 on any session: back at once with the different
     // credential, though the backoff is 30s.
+    h.wait(State::Up).await;
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    h.stop().await;
+
+    // The same, when the new session ends after its prefix and before its
+    // routes: the move does not announce it.
+    let p = provider().await;
+    p.set_h3(H3Mode::Refuse(503));
+    let (source, calls) = counting(vec![p.token(), "rotated".into()]);
+    let cfg = masque_config(&p, HttpMode::Auto).with_test_timers(
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+    );
+    let mut h = Harness::with_backoff(p, cfg, source, long_backoff());
+    h.wait(State::Fallback).await;
+    h.provider.set_opening(true, false);
+    h.provider.set_h3(H3Mode::Normal);
+    let p = &h.provider;
+    until("the HTTP/3 session", || p.admitted().len() == 2).await;
+    h.provider.set_opening(true, true);
+    h.provider.rotate_token("rotated");
+    let t = Instant::now();
+    assert!(h.provider.end_session_with(SESSION_END_CREDENTIAL));
+    let d = down_without_up(&mut h, "move").await;
+    assert_eq!(d.error.unwrap().kind(), &ErrorKind::CredentialRefused);
     h.wait(State::Up).await;
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     assert_eq!(calls.load(Ordering::SeqCst), 2);

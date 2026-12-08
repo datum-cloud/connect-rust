@@ -11,7 +11,9 @@ use sdk::Device;
 use sdk::device::{PacketSender, TrySendError};
 
 use crate::base::datum_connect_status::{self, *};
-use crate::util::{Fail, UserData, bytes_in, copy_out, free, guard, handle, out, str_in};
+use crate::util::{
+    Fail, UserData, bytes_in, copy_out, free, guard, handle, out_handle, out_required, str_in,
+};
 
 /// The host side of a tunnel. It belongs to the caller: a client never
 /// closes it. Free it with `datum_connect_device_free` after the clients
@@ -22,12 +24,15 @@ pub struct datum_connect_device {
     name: Option<String>,
 }
 
+/// Writes a new device through `out_device`. A NULL `out_device` drops `d`,
+/// closing what it opened; the constructors check it before opening
+/// anything.
 fn new_device(
     out_device: *mut *mut datum_connect_device,
     d: datum_connect_device,
 ) -> Result<(), Fail> {
     // SAFETY: out-parameter contract.
-    unsafe { out(out_device, Box::into_raw(Box::new(d)), "out_device") }
+    unsafe { out_handle(out_device, d, "out_device") }
 }
 
 /// Creates a TUN interface with the given MTU, named `name`, or named by
@@ -45,6 +50,7 @@ pub unsafe extern "C" fn datum_connect_device_tun_create(
     out_device: *mut *mut datum_connect_device,
 ) -> datum_connect_status {
     guard(|| {
+        out_required(out_device, "out_device")?;
         // SAFETY: string contract.
         let name = unsafe { str_in(name, len, "name") }?;
         tun_create(name, mtu, out_device)
@@ -108,7 +114,10 @@ pub unsafe extern "C" fn datum_connect_device_from_fd(
     fd: c_int,
     out_device: *mut *mut datum_connect_device,
 ) -> datum_connect_status {
-    guard(|| from_fd(fd, out_device))
+    guard(|| {
+        out_required(out_device, "out_device")?;
+        from_fd(fd, out_device)
+    })
 }
 
 #[cfg(all(feature = "tun", unix))]
@@ -166,6 +175,7 @@ pub unsafe extern "C" fn datum_connect_device_packets_new(
 ) -> datum_connect_status {
     guard(|| {
         let f = outbound.ok_or_else(|| crate::util::null("outbound"))?;
+        out_required(out_device, "out_device")?;
         if queue == 0 {
             return Err(Fail::new(
                 DATUM_CONNECT_ERR_INVALID_ARGUMENT,
@@ -223,4 +233,30 @@ pub unsafe extern "C" fn datum_connect_device_packets_send(
 pub unsafe extern "C" fn datum_connect_device_free(device: *mut datum_connect_device) {
     // SAFETY: a handle from this library, freed once.
     unsafe { free(device) }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::ptr::null_mut;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn a_null_destination_closes_the_device() {
+        let held = Arc::new(());
+        let in_callback = held.clone();
+        let (device, sender) = Device::packets_with_callback(1, move |_: &[u8]| {
+            let _ = &in_callback;
+        });
+        let d = datum_connect_device {
+            device,
+            sender: Some(sender),
+            name: None,
+        };
+        let f = new_device(null_mut(), d).unwrap_err();
+        assert_eq!(f.status, DATUM_CONNECT_ERR_NULL);
+        assert_eq!(Arc::strong_count(&held), 1, "the device leaked");
+    }
 }

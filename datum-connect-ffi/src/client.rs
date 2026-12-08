@@ -19,12 +19,12 @@ use crate::config::datum_connect_config;
 use crate::credential::datum_connect_credential_source;
 use crate::device::datum_connect_device;
 use crate::event::{
-    datum_connect_event, datum_connect_network, datum_connect_state, datum_connect_stats,
-    new_network, state_of, write_stats,
+    datum_connect_event, datum_connect_network, datum_connect_state, datum_connect_stats, state_of,
+    write_stats,
 };
 use crate::util::{
-    Fail, R, UserData, block_on, block_on_timeout, guard, handle, lock, out, refuse_in_callback,
-    runtime, set_last_error, status_of, timeout_of,
+    Fail, R, UserData, block_on, block_on_timeout, guard, handle, lock, out, out_handle,
+    out_required, refuse_in_callback, runtime, set_last_error, status_of, timeout_of,
 };
 
 enum Run {
@@ -275,16 +275,14 @@ pub unsafe extern "C" fn datum_connect_client_new(
         let cfg = unsafe { handle(config, "config") }?;
         // SAFETY: handle contract.
         let cred = unsafe { handle(credential, "credential") }?;
-        if out_client.is_null() {
-            return Err(crate::util::null("out_client"));
-        }
+        out_required(out_client, "out_client")?;
         let (masque, backoff) = lock(&cfg.inner).clone();
         let client = {
             let _rt = runtime()?.enter();
             Client::new(Config::new(masque, cred.inner.clone()).with_backoff(backoff))?
         };
         let pull = tokio::sync::Mutex::new(client.events());
-        let c = Box::new(datum_connect_client {
+        let c = datum_connect_client {
             client,
             shared: Arc::new(Shared {
                 run: Mutex::new(RunState {
@@ -296,9 +294,9 @@ pub unsafe extern "C" fn datum_connect_client_new(
             pull,
             missed: AtomicU64::new(0),
             callbacks: Arc::default(),
-        });
+        };
         // SAFETY: out-parameter contract.
-        unsafe { out(out_client, Box::into_raw(c), "out_client") }
+        unsafe { out_handle(out_client, c, "out_client") }
     })
 }
 
@@ -452,22 +450,14 @@ pub unsafe extern "C" fn datum_connect_client_next_event(
     guard(|| {
         // SAFETY: handle contract.
         let c = unsafe { handle(client, "client") }?;
-        if out_event.is_null() {
-            return Err(crate::util::null("out_event"));
-        }
+        out_required(out_event, "out_event")?;
         let e = match timeout_of(timeout_ms) {
             Some(Duration::ZERO) => c.try_next_event()?,
             timeout => block_on_timeout(timeout, c.next_event())?
                 .ok_or_else(|| Fail::new(DATUM_CONNECT_ERR_TIMEOUT, "no event"))??,
         };
         // SAFETY: out-parameter contract.
-        unsafe {
-            out(
-                out_event,
-                Box::into_raw(Box::new(datum_connect_event { event: e })),
-                "out_event",
-            )
-        }
+        unsafe { out_handle(out_event, datum_connect_event { event: e }, "out_event") }
     })
 }
 
@@ -571,7 +561,13 @@ pub unsafe extern "C" fn datum_connect_client_network(
             .network()
             .ok_or_else(|| Fail::new(DATUM_CONNECT_ERR_NOT_FOUND, "the client is not up"))?;
         // SAFETY: out-parameter contract.
-        unsafe { out(out_network, new_network(n), "out_network") }
+        unsafe {
+            out_handle(
+                out_network,
+                datum_connect_network { network: n },
+                "out_network",
+            )
+        }
     })
 }
 

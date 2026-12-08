@@ -8,16 +8,18 @@
 use std::io;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ipnet::Ipv6Net;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::config::{DEFAULT_H3_RETRY, HttpMode, MAX_H3_RETRY, Resolved};
 use super::packet::{self, Verdict};
-use super::session::{SendOutcome, Session};
+use super::session::{Assignment, SendOutcome, Session};
 use super::{Config, DialError, h2, h3};
 use crate::client::{self, Reporter};
 use crate::credential::{BearerToken, BoxFuture};
@@ -506,8 +508,17 @@ impl Live {
 /// Moves packets from the session to the device until the session ends or
 /// the device is gone. A packet that fails the inbound rules, or that the
 /// device refuses, is dropped and counted; it never ends the session.
+///
+/// A device write can wait a long time, for example while the
+/// application's queue is full. The session's end is watched during that
+/// wait, and ends this side at once, dropping the packet. A new assignment
+/// during the wait drops the write the next time it is polled, at the
+/// latest when the queue drains, and the packet is checked again against
+/// the new prefix.
 async fn receive(session: Arc<Session>, link: Arc<DeviceLink>, reporter: Arc<Reporter>) -> End {
     let mut burst = 0;
+    // Its seen version belongs to the prefix the packet was checked against.
+    let mut checked = session.assignment.clone();
     loop {
         let pkt = match session.recv().await {
             Ok(p) => p,
@@ -518,25 +529,39 @@ async fn receive(session: Arc<Session>, link: Arc<DeviceLink>, reporter: Arc<Rep
                 };
             }
         };
-        let prefix = session.assignment.borrow().prefix;
-        match inbound(&pkt, prefix) {
-            Err(why) => {
+        loop {
+            let prefix = checked.borrow_and_update().prefix;
+            if let Err(why) = inbound(&pkt, prefix) {
                 debug!(why, "dropping a packet from the provider");
                 reporter.dropped();
+                break;
             }
-            Ok(()) => match link.write(&pkt).await {
-                Ok(()) => reporter.received(pkt.len()),
-                Err(e) if device::is_gone(&e) => {
+            let wrote = tokio::select! {
+                biased;
+                e = session.ended() => {
+                    return End {
+                        error: e,
+                        device: false,
+                    };
+                }
+                r = deliver(&link, &pkt, &checked) => r,
+            };
+            match wrote {
+                // The assignment changed: check the packet again.
+                None => continue,
+                Some(Ok(())) => reporter.received(pkt.len()),
+                Some(Err(e)) if device::is_gone(&e) => {
                     return End {
                         error: device_error(e),
                         device: true,
                     };
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     debug!(error = %e, "device refused a packet from the provider");
                     reporter.dropped();
                 }
-            },
+            }
+            break;
         }
         // The provider can keep this side busy without a pause; the send
         // side and the timers share its task.
@@ -546,6 +571,31 @@ async fn receive(session: Arc<Session>, link: Arc<DeviceLink>, reporter: Arc<Rep
             tokio::task::yield_now().await;
         }
     }
+}
+
+/// Writes `packet` to the device, unless the assignment changes after
+/// `checked` last saw it. Returns `None` when it changed: the write is
+/// dropped, and a dropped device write never writes its packet later.
+async fn deliver(
+    link: &DeviceLink,
+    packet: &[u8],
+    checked: &watch::Receiver<Assignment>,
+) -> Option<io::Result<()>> {
+    let mut write = std::pin::pin!(link.write(packet));
+    std::future::poll_fn(|cx| {
+        // The read lock is held while the write is polled, so a new
+        // assignment can't land between this check and the write taking
+        // the packet. A write blocked on a full queue is polled again when
+        // the queue drains, and the check runs first. A
+        // `packets_with_callback` function runs under this lock, which is
+        // one reason it must return quickly.
+        let seen = checked.borrow();
+        if seen.has_changed() {
+            return Poll::Ready(None);
+        }
+        write.as_mut().poll(cx).map(Some)
+    })
+    .await
 }
 
 /// The rules a packet from the provider passes before it goes to the
@@ -577,7 +627,7 @@ mod tests {
     use crate::masque::capsule::parse_route_advertisement;
     use crate::masque::capsule::tests::range_v6;
     use crate::masque::packet::tests::ipv6;
-    use crate::masque::session::{Assignment, EndSignal, SendPermit, SessionIo};
+    use crate::masque::session::{EndSignal, SendPermit, SessionIo};
 
     #[tokio::test(start_paused = true)]
     async fn selector_backs_off_and_resets() {
@@ -1119,6 +1169,73 @@ mod tests {
         assert_eq!(*picky.kept.lock().unwrap(), vec![inbound_packet()]);
         assert_eq!(picky.writes.load(Ordering::SeqCst), 2);
         assert_eq!(client.state(), State::Up);
+    }
+
+    // The application doesn't read its one-packet queue: the first packet
+    // from the provider fills it and the second waits for room. A session
+    // end must still end the attempt, with the queue still full.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_is_seen_while_the_device_is_full() {
+        for transport in [Transport::H2, Transport::H3] {
+            let tunnel = tunnel();
+            let (reporter, client) = Reporter::detached();
+            let (dev, _tx, mut rx) = Device::packets(1);
+            let link = Arc::new(DeviceLink::new(dev));
+            let (s, remote) = session(transport, false);
+            let forward = tunnel.forward(s, false, false, &no_dial, link, reporter);
+            let script = async {
+                remote.inbound.send(inbound_packet()).unwrap();
+                remote.inbound.send(inbound_packet()).unwrap();
+                until(&client, "first delivery", |c| c.stats().packets_in == 1).await;
+                settle().await;
+                remote.end.end(Error::session_ended(1));
+            };
+            let (err, ()) = tokio::time::timeout(WAIT, async { tokio::join!(forward, script) })
+                .await
+                .unwrap_or_else(|_| panic!("{transport}: the end was not seen"));
+            assert_eq!(err.kind(), &ErrorKind::Replaced, "{transport}: {err}");
+            assert_eq!(rx.try_recv(), Some(inbound_packet()));
+            assert!(
+                rx.try_recv().is_none(),
+                "{transport}: delivered after the end"
+            );
+            assert_eq!(client.stats().packets_in, 1);
+        }
+    }
+
+    // A packet waiting for room in a full device queue was checked against
+    // the old prefix. Once the provider assigns a new one, draining the
+    // queue must not let that packet through.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_prefix_cancels_a_delivery_waiting_for_the_device() {
+        for transport in [Transport::H2, Transport::H3] {
+            let tunnel = tunnel();
+            let (reporter, client) = Reporter::detached();
+            let (dev, _tx, mut rx) = Device::packets(1);
+            let link = Arc::new(DeviceLink::new(dev));
+            let (s, remote) = session(transport, false);
+            let forward = tunnel.forward(s, false, false, &no_dial, link, reporter);
+            let moved: Ipv6Net = "2001:db8:5::/96".parse().unwrap();
+            let fresh = Bytes::from(ipv6(REMOTE, "2001:db8:5::1", 100, 64));
+            during(forward, async {
+                remote.inbound.send(inbound_packet()).unwrap();
+                remote.inbound.send(inbound_packet()).unwrap();
+                until(&client, "first delivery", |c| c.stats().packets_in == 1).await;
+                settle().await;
+                remote.assignment.send_modify(|a| a.prefix = Some(moved));
+                until(&client, "the new network", |c| {
+                    c.network().is_some_and(|n| n.prefix == moved)
+                })
+                .await;
+                assert_eq!(rx.recv().await, Some(inbound_packet()));
+                settle().await;
+                remote.inbound.send(fresh.clone()).unwrap();
+                assert_eq!(rx.recv().await, Some(fresh.clone()), "{transport}");
+            })
+            .await;
+            assert_eq!(client.stats().packets_in, 2);
+            assert_eq!(client.stats().dropped, 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]

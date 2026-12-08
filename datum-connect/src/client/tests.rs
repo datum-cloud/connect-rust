@@ -647,6 +647,117 @@ async fn core_26_fallback_reports_fallback() {
     run.await.unwrap().unwrap();
 }
 
+// A network change reported while the loop waits on the credential source
+// does not end the attempt that follows, but it still counts: the tunnel
+// forgets the HTTP/3 skip and the grown move-back wait, and the backoff
+// starts over.
+#[tokio::test(start_paused = true)]
+async fn change_during_credential_fetch_resets_the_skip_and_backoff() {
+    const MOVE_BACK: Duration = Duration::from_secs(30);
+
+    /// Models the MASQUE tunnel's choice of transport: HTTP/3 fails on the
+    /// first attempt, which skips it and grows the move-back wait.
+    #[derive(Default)]
+    struct Skipping {
+        skip_h3: Mutex<bool>,
+        move_back: Mutex<Option<Duration>>,
+        /// For each attempt: the transport it tried first, the move-back
+        /// wait it started with, and when it started.
+        tries: Mutex<Vec<(Transport, Duration, Instant)>>,
+    }
+    impl Tunnel for Arc<Skipping> {
+        fn network_changed(&self) {
+            *self.skip_h3.lock().unwrap() = false;
+            *self.move_back.lock().unwrap() = Some(MOVE_BACK);
+        }
+
+        fn run<'a>(
+            &'a self,
+            _token: &'a BearerToken,
+            _device: Arc<DeviceLink>,
+            reporter: Arc<Reporter>,
+        ) -> BoxFuture<'a, Error> {
+            Box::pin(async move {
+                let skip = *self.skip_h3.lock().unwrap();
+                let first = if skip { Transport::H2 } else { Transport::H3 };
+                let wait = self.move_back.lock().unwrap().unwrap_or(MOVE_BACK);
+                let n = {
+                    let mut tries = self.tries.lock().unwrap();
+                    tries.push((first, wait, Instant::now()));
+                    tries.len()
+                };
+                match n {
+                    1 => {
+                        // HTTP/3 fails, and so does a move back: skip it and
+                        // double the wait. The HTTP/2 session then drops.
+                        *self.skip_h3.lock().unwrap() = true;
+                        *self.move_back.lock().unwrap() = Some(MOVE_BACK * 2);
+                        reporter.up(net(), H2_FALLBACK);
+                        transient()
+                    }
+                    2 => transient(),
+                    _ => {
+                        reporter.up(net(), if skip { H2_FALLBACK } else { H3 });
+                        std::future::pending().await
+                    }
+                }
+            })
+        }
+    }
+
+    // The second fetch, the one before the second attempt, waits for the
+    // test.
+    let calls = Arc::new(AtomicU32::new(0));
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let source = {
+        let calls = calls.clone();
+        let resume = resume.clone();
+        Arc::new(Callback::new(move || {
+            let i = calls.fetch_add(1, Ordering::SeqCst);
+            let resume = resume.clone();
+            async move {
+                if i == 1 {
+                    resume.notified().await;
+                }
+                BearerToken::new("tok")
+            }
+        }))
+    };
+    let tunnel = Arc::new(Skipping::default());
+    let c = Client::with_tunnel(Box::new(tunnel.clone()), source, Backoff::default());
+    let mut ev = c.events();
+    let run = spawn_run(&c);
+
+    until_state(&mut ev, State::Fallback).await;
+    // After the HTTP/2 session drops, the client waits 1 s, doubles the
+    // backoff to 2 s and fetches the credential again.
+    while calls.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    settle().await;
+    c.network_changed();
+    settle().await;
+    resume.notify_one();
+
+    let up = loop {
+        let e = next_event(&mut ev).await;
+        if matches!(e.state, State::Up | State::Fallback) {
+            break e;
+        }
+    };
+    c.stop();
+    run.await.unwrap().unwrap();
+
+    let tries = tunnel.tries.lock().unwrap();
+    assert_eq!(tries.len(), 3);
+    // The attempt after the change tries HTTP/3 first, with the move-back
+    // wait back at its initial value.
+    assert_eq!((tries[1].0, tries[1].1), (Transport::H3, MOVE_BACK));
+    // The backoff started over: 1 s after that attempt failed, not 2 s.
+    assert_eq!(tries[2].2 - tries[1].2, Backoff::default().initial);
+    assert_eq!(up.path, Some(H3));
+}
+
 // A stop between the call to run and the first poll of its future ends the
 // run: the client is running from the call.
 #[tokio::test(start_paused = true)]
