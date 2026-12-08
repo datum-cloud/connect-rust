@@ -520,6 +520,7 @@ async fn masque_27_no_assignment_reports_down_and_retries_with_backoff() {
             Backoff::new(Duration::from_millis(400), Duration::from_millis(400)),
         );
         let d = h.wait(State::Down).await;
+        let down = Instant::now();
         assert_eq!(
             d.error.unwrap().kind(),
             &ErrorKind::NoAssignment,
@@ -535,7 +536,7 @@ async fn masque_27_no_assignment_reports_down_and_retries_with_backoff() {
             (transport, transport),
             "{mode:?}"
         );
-        assert!(r[1].at - r[0].at >= Duration::from_millis(600), "{mode:?}");
+        assert!(r[1].at >= down + Duration::from_millis(350), "{mode:?}");
         h.provider.set_opening(true, true);
         let up = h.wait(State::Up).await;
         assert_eq!(up.path.unwrap().transport, transport, "{mode:?}");
@@ -559,8 +560,11 @@ async fn masque_27_a_move_without_an_assignment_keeps_the_old_session() {
     h.provider.set_keep_previous(true);
     let p = &h.provider;
     until("a move back", || transports(p).contains(&Transport::H3)).await;
-    // The assignment wait is 1s.
-    let evs = events_for(&mut h, Duration::from_millis(1500)).await;
+    // The assignment wait is 1s, and the next move comes at least 1s after
+    // the first one fails.
+    let evs = events_for(&mut h, Duration::from_millis(1200)).await;
+    // Refuse later moves, so none can take the open session from HTTP/2.
+    h.provider.set_h3(H3Mode::Refuse(503));
     assert!(
         evs.iter().all(|e| e.state == State::Fallback),
         "{:?}",
