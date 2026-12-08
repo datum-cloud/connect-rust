@@ -27,7 +27,7 @@ if(NOT EXISTS "${static_libs_file}")
   message(FATAL_ERROR "The archive has no ${static_libs_file}: the system libraries the static library needs")
 endif()
 file(STRINGS "${static_libs_file}" static_libs_line LIMIT_COUNT 1)
-if(NOT static_libs_line)
+if(static_libs_line STREQUAL "")
   message(FATAL_ERROR "${static_libs_file} is empty")
 endif()
 # One list item per library, keeping "-framework <name>" together.
