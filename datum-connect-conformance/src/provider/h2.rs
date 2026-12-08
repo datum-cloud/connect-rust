@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
-use super::wire::{DATAGRAM, Decoder, datagram_capsule, get_varint};
+use super::wire::{DATAGRAM, Decoder, datagram_capsule, get_varint, session_end_capsule};
 use super::{Ctl, Shared, admitted_response};
 
 pub(crate) async fn serve(
@@ -106,7 +106,18 @@ async fn request(
                 Some(Ctl::Capsule(b)) => { let _ = send.send_data(b, false); }
                 Some(Ctl::Packet(p)) => { let _ = send.send_data(datagram_capsule(&p), false); }
                 Some(Ctl::H3Datagram(_)) => {}
-                Some(Ctl::End) | None => {
+                Some(Ctl::End { session_end, reset }) => {
+                    if let Some(value) = session_end {
+                        let _ = send.send_data(session_end_capsule(&value), false);
+                    }
+                    if reset {
+                        send.send_reset(::h2::Reason::INTERNAL_ERROR);
+                    } else {
+                        let _ = send.send_data(Bytes::new(), true);
+                    }
+                    break;
+                }
+                None => {
                     let _ = send.send_data(Bytes::new(), true);
                     break;
                 }

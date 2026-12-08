@@ -6,6 +6,7 @@
 //! network it was assigned, and the packets it carries.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use ipnet::Ipv6Net;
@@ -201,11 +202,17 @@ pub(crate) async fn read_capsules(
     datagrams: Option<mpsc::Sender<Bytes>>,
 ) -> Error {
     let mut dec = Decoder::default();
+    // The reason the provider gave for ending the session. It counts only
+    // when the stream then closes cleanly: a reset loses it.
+    let mut reason: Option<u64> = None;
     loop {
         let chunk = match source.next_chunk().await {
             Ok(Some(c)) => c,
             Ok(None) => {
-                return Error::transient("masque: provider ended the session");
+                return match reason {
+                    Some(r) => Error::session_ended(r),
+                    None => Error::transient("masque: provider ended the session"),
+                };
             }
             Err(e) => return e,
         };
@@ -258,9 +265,23 @@ pub(crate) async fn read_capsules(
                         changed
                     });
                 }
+                capsule::SESSION_END => {
+                    // An empty capsule gives no reason; the first one counts.
+                    reason.get_or_insert(capsule::session_end_reason(&value));
+                }
                 _ => {} // unknown capsule types are skipped
             }
         }
+    }
+}
+
+/// Why a session ended, from what a wait on the end signal returned.
+fn ended_error(e: Result<watch::Ref<'_, Option<Error>>, watch::error::RecvError>) -> Error {
+    match e {
+        Ok(e) => e
+            .clone()
+            .unwrap_or_else(|| Error::transient("masque: session ended")),
+        Err(_) => Error::transient("masque: session ended"),
     }
 }
 
@@ -271,12 +292,29 @@ pub(crate) async fn await_network(
     timers: &Timers,
 ) -> Result<(), Error> {
     let assigned = async {
-        tokio::select! {
-            r = assignment.wait_for(|a| a.prefix.is_some()) => r.map(|_| ()).map_err(|_| Error::transient("masque: session ended")),
-            e = ended.wait_for(|e| e.is_some()) => Err(match e {
-                Ok(e) => e.clone().unwrap_or_else(|| Error::transient("masque: session ended")),
-                Err(_) => Error::transient("masque: session ended"),
-            }),
+        // Some(why) when the session ended first, None when the assignment
+        // channel closed.
+        let first = tokio::select! {
+            r = assignment.wait_for(|a| a.prefix.is_some()) => match r {
+                Ok(_) => return Ok(()),
+                Err(_) => None,
+            },
+            e = ended.wait_for(|e| e.is_some()) => Some(ended_error(e)),
+        };
+        match first {
+            Some(why) => Err(why),
+            // The capsule reader drops the assignment as it returns, just
+            // before it records why the session ended. The reason says
+            // more than the closed channel does.
+            None => {
+                let why =
+                    tokio::time::timeout(Duration::from_secs(1), ended.wait_for(|e| e.is_some()))
+                        .await;
+                Err(match why {
+                    Ok(e) => ended_error(e),
+                    Err(_) => Error::transient("masque: session ended"),
+                })
+            }
         }
     };
     match tokio::time::timeout(timers.assignment_wait, assigned).await {
@@ -390,6 +428,26 @@ mod tests {
         .await;
         assert!(err.to_string().contains("withdrew"));
         assert_eq!(a.prefix, None);
+    }
+
+    // SESSION-03 at unit level: no capsule, an empty one, or a reset gives no
+    // reason; otherwise the reason is the first varint.
+    #[tokio::test]
+    async fn session_end_reason_reaches_the_error() {
+        use crate::masque::capsule::SESSION_END;
+        for (value, want) in [
+            (vec![1u8], Some(1)),
+            (vec![3, 7, 7], Some(3)),
+            (vec![], Some(0)),
+        ] {
+            let (err, _, _) = run(vec![capsule(SESSION_END, &value)], true).await;
+            assert_eq!(err.session_end_reason(), want);
+        }
+        let (err, _, _) = run(vec![], true).await;
+        assert_eq!(err.session_end_reason(), None);
+        // A reset after the capsule loses the reason.
+        let (err, _, _) = run(vec![capsule(SESSION_END, &[1])], false).await;
+        assert_eq!(err.session_end_reason(), None);
     }
 
     #[tokio::test]

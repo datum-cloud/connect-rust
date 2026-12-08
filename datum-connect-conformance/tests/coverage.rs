@@ -109,7 +109,7 @@ fn vendored_contract_is_the_version_the_sdk_meets() {
 #[test]
 fn every_scenario_has_a_test_that_runs() {
     let wanted = scenarios();
-    assert_eq!(wanted.len(), 60, "the v0.1 contract has 60 scenarios");
+    assert_eq!(wanted.len(), 75, "the v0.2 contract has 75 scenarios");
     let (found, not_tests) = scenario_tests();
     assert!(
         not_tests.is_empty(),

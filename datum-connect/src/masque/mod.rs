@@ -16,7 +16,7 @@ mod session;
 mod tls;
 mod tunnel;
 
-pub use config::{Config, TransportMode};
+pub use config::{Config, HttpMode};
 pub(crate) use tunnel::Tunnel;
 
 use crate::error::Error;
@@ -27,4 +27,17 @@ use crate::error::Error;
 pub(crate) struct DialError {
     pub(crate) error: Error,
     pub(crate) try_other_transport: bool,
+}
+
+impl DialError {
+    /// A failure the other HTTP version may get past. One the provider
+    /// decided, such as a session ended for its credential or because
+    /// another client took over, it won't.
+    pub(crate) fn new(error: Error) -> Self {
+        let decided = error.is_terminal() || *error.kind() == crate::ErrorKind::CredentialRefused;
+        Self {
+            error,
+            try_other_transport: !decided,
+        }
+    }
 }

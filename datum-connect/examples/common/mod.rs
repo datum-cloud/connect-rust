@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clap::Args;
 use datum_connect::credential::GrantSource;
-use datum_connect::masque::{self, TransportMode};
+use datum_connect::masque::{self, HttpMode};
 
 /// The shared settings.
 #[derive(Debug, Args)]
@@ -44,8 +44,8 @@ pub(crate) struct Flags {
     #[arg(long, default_value = "MASQUE_CREDENTIAL")]
     credential_env: String,
     /// auto, h3 or h2
-    #[arg(long, env = "MASQUE_TRANSPORT", default_value = "auto", value_parser = parse_transport)]
-    pub(crate) transport: TransportMode,
+    #[arg(long, env = "MASQUE_HTTP", default_value = "auto", value_parser = parse_http)]
+    pub(crate) http: HttpMode,
     /// After falling back to HTTP/2, wait this long before moving back to
     /// HTTP/3, such as 30s or 2m; negative turns it off [default: 30s]
     #[arg(long, env = "MASQUE_H3_RETRY", allow_hyphen_values = true, value_parser = parse_h3_retry)]
@@ -92,7 +92,7 @@ impl Flags {
         let mut cfg = masque::Config::new(&self.authority, vpc);
         cfg.endpoint = self.endpoint.clone();
         cfg.server_name = self.server_name.clone();
-        cfg.transport = self.transport;
+        cfg.http = self.http;
         if let Some(path) = &self.ca_file {
             let pem = std::fs::read(path).map_err(|e| format!("--ca {}: {e}", path.display()))?;
             cfg.root_cas_pem = Some(pem);
@@ -116,11 +116,11 @@ enum H3Retry {
     After(Duration),
 }
 
-fn parse_transport(s: &str) -> Result<TransportMode, String> {
+fn parse_http(s: &str) -> Result<HttpMode, String> {
     match s.to_ascii_lowercase().as_str() {
-        "auto" => Ok(TransportMode::Auto),
-        "h3" => Ok(TransportMode::H3),
-        "h2" => Ok(TransportMode::H2),
+        "auto" => Ok(HttpMode::Auto),
+        "h3" => Ok(HttpMode::H3),
+        "h2" => Ok(HttpMode::H2),
         _ => Err("must be auto, h3 or h2".into()),
     }
 }

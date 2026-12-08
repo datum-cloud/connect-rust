@@ -13,6 +13,7 @@
 //! cargo test -p datum-connect-conformance --no-fail-fast 2>&1 \
 //!   | conformance-report [--revision REV] [--cargo-status N] [--summary FILE]
 //! conformance-report --contract-url
+//! conformance-report --masque-url
 //! ```
 //!
 //! `--cargo-status` is the exit status of that `cargo test`, so a run that
@@ -148,7 +149,14 @@ struct Row<'a> {
     verdict: Verdict,
 }
 
-fn rows<'a>(scenarios: &'a [Scenario], res: &'a Results) -> Vec<Row<'a>> {
+/// Scenarios that can't run yet, each with the reason.
+type BlockedList = &'static [(&'static str, &'static str)];
+
+fn rows<'a>(
+    scenarios: &'a [Scenario],
+    res: &'a Results,
+    blocked_list: BlockedList,
+) -> Vec<Row<'a>> {
     scenarios
         .iter()
         .map(|scenario| {
@@ -160,7 +168,10 @@ fn rows<'a>(scenarios: &'a [Scenario], res: &'a Results) -> Vec<Row<'a>> {
                 })
                 .map(|((_, name), o)| (name.as_str(), *o))
                 .collect();
-            let blocked = contract::blocked(&scenario.id);
+            let blocked = blocked_list
+                .iter()
+                .find(|(id, _)| *id == scenario.id)
+                .map(|(_, why)| *why);
             let failed = tests.iter().any(|(_, o)| *o == Outcome::Fail);
             let passed = tests.iter().any(|(_, o)| *o == Outcome::Pass);
             let ignored = tests.iter().any(|(_, o)| *o == Outcome::Ignored);
@@ -188,8 +199,9 @@ fn report(
     res: &Results,
     revision: &str,
     cargo_status: i32,
+    blocked_list: BlockedList,
 ) -> (String, bool) {
-    let rows = rows(scenarios, res);
+    let rows = rows(scenarios, res, blocked_list);
     let count = |v: Verdict| rows.iter().filter(|r| r.verdict == v).count();
     let (passing, blocked, failing) = (
         count(Verdict::Pass),
@@ -291,6 +303,7 @@ fn report(
 
 struct Args {
     contract_url: bool,
+    masque_url: bool,
     revision: String,
     cargo_status: i32,
     summary: Option<String>,
@@ -299,6 +312,7 @@ struct Args {
 fn args() -> Result<Args, String> {
     let mut a = Args {
         contract_url: false,
+        masque_url: false,
         revision: String::new(),
         cargo_status: 0,
         summary: std::env::var("GITHUB_STEP_SUMMARY")
@@ -309,6 +323,7 @@ fn args() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--contract-url" => a.contract_url = true,
+            "--masque-url" => a.masque_url = true,
             "--revision" => a.revision = it.next().ok_or("--revision needs a value")?,
             "--cargo-status" => {
                 let v = it.next().ok_or("--cargo-status needs a value")?;
@@ -329,6 +344,10 @@ fn run() -> Result<bool, String> {
         println!("{}", contract::RAW_URL);
         return Ok(true);
     }
+    if args.masque_url {
+        println!("{}", contract::MASQUE_RAW_URL);
+        return Ok(true);
+    }
     let mut input = String::new();
     io::stdin()
         .read_to_string(&mut input)
@@ -338,6 +357,7 @@ fn run() -> Result<bool, String> {
         &read(&input),
         &args.revision,
         args.cargo_status,
+        contract::BLOCKED,
     );
     io::stdout()
         .write_all(text.as_bytes())
@@ -381,6 +401,9 @@ mod tests {
         .to_vec()
     }
 
+    /// What the report's own tests treat as blocked.
+    const TEST_BLOCKED: BlockedList = &[("CORE-12", "no signal")];
+
     const PASSING: &str = "\
    Compiling datum-connect-conformance v0.1.0
      Running tests/core.rs (target/debug/deps/core-0123)
@@ -417,7 +440,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     #[test]
     fn passing_run_conforms_with_blocked_scenario() {
-        let (text, ok) = report(&scenarios(), &read(PASSING), "abc123", 0);
+        let (text, ok) = report(&scenarios(), &read(PASSING), "abc123", 0, TEST_BLOCKED);
         assert!(ok, "{text}");
         assert!(text.contains("2 of 3 scenarios passing, 1 blocked, 0 failing"));
         assert!(text.contains("| CORE-12 | Blocked one | blocked: "));
@@ -449,7 +472,7 @@ error: test failed, to rerun pass `--test core`
         assert_eq!(res.failure_output.len(), 1);
         assert_eq!(res.failure_output[0].0, "core_01_missing_config_fails");
         assert_eq!(res.failure_output[0].1.len(), 2);
-        let (text, ok) = report(&scenarios(), &res, "", 101);
+        let (text, ok) = report(&scenarios(), &res, "", 101, TEST_BLOCKED);
         assert!(!ok);
         assert!(text.contains(
             "| CORE-01 | First | **FAIL** | `core_01_missing_config_fails` (**failed**) |"
@@ -464,7 +487,7 @@ error: test failed, to rerun pass `--test core`
     fn passing_output_with_failed_cargo_fails() {
         // Every test cargo printed passed, but cargo itself exited nonzero,
         // as when it's interrupted before the suite finishes.
-        let (text, ok) = report(&scenarios(), &read(PASSING), "", 130);
+        let (text, ok) = report(&scenarios(), &read(PASSING), "", 130, TEST_BLOCKED);
         assert!(!ok, "{text}");
         assert!(text.contains("**does not pass**"));
         assert!(text.contains("`cargo test` exited with status 130"));
@@ -477,7 +500,7 @@ error: test failed, to rerun pass `--test core`
             "test dev_01_packets_reach_next_tunnel ... ok",
             "test dev_01_packets_reach_next_tunnel ... ignored",
         );
-        let (text, ok) = report(&scenarios(), &read(&input), "", 0);
+        let (text, ok) = report(&scenarios(), &read(&input), "", 0, TEST_BLOCKED);
         assert!(!ok);
         assert!(text.contains("| DEV-01 | Third | **FAIL** |"));
     }
@@ -486,18 +509,18 @@ error: test failed, to rerun pass `--test core`
     fn build_failure_or_empty_input_fails() {
         let input =
             "error[E0425]: cannot find value `x`\nerror: could not compile `datum-connect`\n";
-        let (text, ok) = report(&scenarios(), &read(input), "", 101);
+        let (text, ok) = report(&scenarios(), &read(input), "", 101, TEST_BLOCKED);
         assert!(!ok);
         assert!(text.contains("No test binary ran"));
         assert!(text.contains("could not compile"));
-        assert!(!report(&scenarios(), &read(""), "", 0).1);
+        assert!(!report(&scenarios(), &read(""), "", 0, TEST_BLOCKED).1);
     }
 
     #[test]
     fn escapes_pipes_in_scenario_text() {
         let mut s = scenarios();
         s[0].text = "a | b".to_owned();
-        let (text, _) = report(&s, &read(PASSING), "", 0);
+        let (text, _) = report(&s, &read(PASSING), "", 0, TEST_BLOCKED);
         assert!(text.contains("| CORE-01 | a \\| b | pass |"));
     }
 }

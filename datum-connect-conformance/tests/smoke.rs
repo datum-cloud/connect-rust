@@ -9,14 +9,14 @@
 mod common;
 
 use common::*;
-use datum_connect::masque::TransportMode;
+use datum_connect::masque::HttpMode;
 use datum_connect::{State, Transport};
 
 #[tokio::test]
 async fn up_over_h3_and_h2() {
     for (mode, state, transport) in [
-        (TransportMode::H3, State::Up, Transport::H3),
-        (TransportMode::H2, State::Up, Transport::H2),
+        (HttpMode::H3, State::Up, Transport::H3),
+        (HttpMode::H2, State::Up, Transport::H2),
     ] {
         let mut h = Harness::new(mode).await;
         let up = h.wait(state).await;

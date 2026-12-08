@@ -221,6 +221,10 @@ impl fmt::Debug for Config {
 /// tunnel ended. The client cancels it by dropping the future, so the future
 /// must do all device I/O itself: a task it spawns may not touch the device.
 pub(crate) trait Tunnel: Send + Sync {
+    /// The host's network changed: forget what an earlier network taught
+    /// the tunnel, such as a path to skip.
+    fn network_changed(&self) {}
+
     fn run<'a>(
         &'a self,
         token: &'a BearerToken,
@@ -543,6 +547,7 @@ impl Client {
             let err = match ended {
                 Ended::NetworkChanged => {
                     info!("network changed; reconnecting");
+                    inner.tunnel.network_changed();
                     wait = inner.backoff.initial;
                     inner.emit(Event::failed(
                         State::Down,
@@ -562,6 +567,40 @@ impl Client {
                 // Retrying can't fix the configuration.
                 inner.emit(Event::failed(State::Down, err.clone()));
                 return Err(err);
+            }
+
+            if err.session_end_reason() == Some(2) {
+                // The provider ended the session because its credential
+                // expired or was retired. Report it, then take the
+                // credential again.
+                inner.emit(Event::failed(State::Down, err.clone()));
+                if let Some(up_at) = first_up
+                    && up_at.elapsed() >= inner.stable_after()
+                {
+                    wait = inner.backoff.initial;
+                }
+                let next = match inner.credential.credential().await {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.down(source_failure(), &mut wait).await;
+                        continue;
+                    }
+                };
+                // The credential fetched here is the one the next attempt
+                // uses, so the source is asked once. The refusal rules apply
+                // to that attempt as to any with a refetched credential.
+                let at_once = first_up.is_some() && next != token;
+                pending = Some(next);
+                if at_once {
+                    // A session that was up, and a different credential: no
+                    // reason to wait.
+                    info!("credential expired; reconnecting with a fresh one");
+                } else {
+                    // The same credential, or a session that never came up:
+                    // wait out the backoff first.
+                    self.wait(&mut wait).await;
+                }
+                continue;
             }
 
             if *err.kind() == ErrorKind::CredentialRefused && first_up.is_none() {
@@ -609,9 +648,17 @@ impl Client {
         let inner = &self.inner;
         warn!(error = %err, retry_in = ?*wait, "tunnel down");
         inner.emit(Event::failed(State::Down, err));
+        self.wait(wait).await;
+    }
+
+    /// Waits out the backoff and doubles it. A network change cuts the wait
+    /// short and resets it.
+    async fn wait(&self, wait: &mut Duration) {
+        let inner = &self.inner;
         tokio::select! {
             _ = inner.changed() => {
                 info!("network changed; retrying now");
+                inner.tunnel.network_changed();
                 *wait = inner.backoff.initial;
             }
             _ = tokio::time::sleep(*wait) => {

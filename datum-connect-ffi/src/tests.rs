@@ -473,7 +473,7 @@ fn null_arguments_are_rejected() {
             DATUM_CONNECT_ERR_NULL
         );
         assert_eq!(
-            datum_connect_config_set_transport(null_mut(), 0),
+            datum_connect_config_set_http(null_mut(), 0),
             DATUM_CONNECT_ERR_NULL
         );
         assert_eq!(
@@ -632,15 +632,15 @@ fn config_is_validated() {
 
         let cfg = config();
         assert_eq!(
-            datum_connect_config_set_transport(cfg, 3),
+            datum_connect_config_set_http(cfg, 3),
             DATUM_CONNECT_ERR_INVALID_ARGUMENT
         );
         for mode in [
-            datum_connect_transport_mode::DATUM_CONNECT_MODE_AUTO,
-            datum_connect_transport_mode::DATUM_CONNECT_MODE_H3,
-            datum_connect_transport_mode::DATUM_CONNECT_MODE_H2,
+            datum_connect_http_mode::DATUM_CONNECT_MODE_AUTO,
+            datum_connect_http_mode::DATUM_CONNECT_MODE_H3,
+            datum_connect_http_mode::DATUM_CONNECT_MODE_H2,
         ] {
-            ok(datum_connect_config_set_transport(cfg, mode as u32));
+            ok(datum_connect_config_set_http(cfg, mode as u32));
         }
         ok(datum_connect_config_set_h3_retry_ms(cfg, 0));
         ok(datum_connect_config_set_dial_timeout_ms(cfg, 1000));

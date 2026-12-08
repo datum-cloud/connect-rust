@@ -14,7 +14,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::*;
 use datum_connect::credential::Static;
-use datum_connect::masque::TransportMode;
+use datum_connect::masque::HttpMode;
 use datum_connect::{Client, Config, Device, ErrorKind, State};
 use datum_connect_conformance::provider::wire;
 
@@ -50,7 +50,7 @@ fn seq_of(packet: &[u8]) -> u16 {
 async fn dev_01_packets_read_during_reconnect_reach_next_tunnel() {
     let p = provider().await;
     p.set_stall_h2_reads(true);
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     h.wait(State::Up).await;
@@ -97,7 +97,7 @@ async fn dev_01_packets_read_during_reconnect_reach_next_tunnel() {
 // device, and the next tunnel sends it.
 #[tokio::test]
 async fn packets_queued_while_down_reach_the_next_tunnel() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
     h.provider.refuse(Some((500, vec![])));
     h.provider.end_session();
@@ -120,7 +120,7 @@ async fn dev_02_device_failure_ends_attempt() {
     let p = provider().await;
     let client = Client::new(
         Config::new(
-            masque_config(&p, TransportMode::H2),
+            masque_config(&p, HttpMode::H2),
             Arc::new(Static::new(p.token()).unwrap()),
         )
         .with_backoff(backoff()),
@@ -136,6 +136,10 @@ async fn dev_02_device_failure_ends_attempt() {
     let d = wait_state(&mut events, State::Down).await;
     assert_eq!(d.error.unwrap().kind(), &ErrorKind::Device);
     until("session closed", || !p.has_session()).await;
+    // It reconnects, after the backoff.
+    until("a second session", || p.requests().len() >= 2).await;
+    let r = p.requests();
+    assert!(r[1].at - r[0].at >= std::time::Duration::from_millis(40));
     client.stop();
     run.await.unwrap().unwrap();
 }
@@ -145,7 +149,7 @@ async fn dev_03_stopping_client_leaves_device_open() {
     let p = provider().await;
     let client = Client::new(
         Config::new(
-            masque_config(&p, TransportMode::H2),
+            masque_config(&p, HttpMode::H2),
             Arc::new(Static::new(p.token()).unwrap()),
         )
         .with_backoff(backoff()),

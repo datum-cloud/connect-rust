@@ -5,7 +5,7 @@
 - a Rust library, `datum-connect`, for Rust applications;
 - a C library, `libdatum_connect` with the header `datum_connect.h`, built from the same code, for every other language. Node.js, Python, Swift, Kotlin and Go load it through their foreign function interfaces.
 
-Its behavior is defined by the [SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.1, and the [Datum Connect SDK enhancement](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/README.md). The contract is normative: where this document and the contract disagree, the contract wins and this document changes. This document covers how the SDK meets the contract, not what the contract requires. It repeats contract text only where a design choice depends on it.
+Its behavior is defined by the [SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.2, and the [Datum Connect SDK enhancement](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/README.md). The contract is normative: where this document and the contract disagree, the contract wins and this document changes. This document covers how the SDK meets the contract, not what the contract requires. It repeats contract text only where a design choice depends on it.
 
 ## Contents
 
@@ -27,18 +27,18 @@ Its behavior is defined by the [SDK contract](https://github.com/datum-cloud/enh
 
 ## Scope
 
-In scope, all from contract version 0.1:
+In scope, all from contract version 0.2:
 
 | Contract part                                                                                                                              | Where it lives                                                     |
 | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
 | Object model, errors, states, events, snapshots                                                                                            | `datum-connect`: `client`, `error`, `network` modules              |
 | Client lifecycle, backoff, network changes                                                                                                 | `datum-connect`: `client`                                          |
 | Credentials, sources, grants                                                                                                               | `datum-connect`: `credential`                                      |
-| MASQUE: configuration, request, contract version, refusals, assigned network, network updates, packets, fallback and moving back to HTTP/3 | `datum-connect`: `masque`                                          |
+| Session: request, contract version, client ID, refusals, `SESSION_END`, assigned network, network updates, moves, packet rules. MASQUE: configuration, paths, fallback and moving back to HTTP/3 | `datum-connect`: `masque`                                          |
 | Devices: TUN, file descriptor, packet I/O                                                                                                  | `datum-connect`: `device`                                          |
 | Applying the network (optional)                                                                                                            | `datum-connect`: `netconfig`, Linux only                           |
 | Logging                                                                                                                                    | `datum-connect` through `tracing`; a log callback in the C library |
-| Conformance: test provider and all 60 scenarios                                                                                            | `datum-connect-conformance`                                        |
+| Conformance: test provider and all 75 scenarios                                                                                            | `datum-connect-conformance`                                        |
 | A C ABI usable from other languages                                                                                                        | `datum-connect-ffi`                                                |
 
 Out of scope, as in the contract: tunnel protocols other than MASQUE, IPv4 inside the tunnel, DNS servers assigned by the provider, and a connection profile fetched from Datum's API. Also out of scope: the userspace device mode, until the contract defines it (see [Open questions](#open-questions)), and published language packages (an npm or PyPI package). The C library is the deliverable. The repository proves that Python and Node.js can use it with smoke tests, not with maintained bindings.
@@ -103,7 +103,7 @@ The names follow the contract's object model in Rust spelling. The signatures be
 ### Client
 
 ```rust
-pub const CONTRACT_VERSION: &str = "0.1";
+pub const CONTRACT_VERSION: &str = "0.2";
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[non_exhaustive]
@@ -200,7 +200,7 @@ pub enum ErrorKind {
 
 ### Adding to the API
 
-The public enums and structs that can grow are `#[non_exhaustive]`: `State`, `ErrorKind`, `Transport`, `masque::TransportMode`, `device::TrySendError`, `Config`, `Backoff`, `masque::Config`, `Event`, `Network`, `Path`, `Stats` and `credential::Grant`. Adding a variant or a field is then not a breaking change. For a caller it means two things:
+The public enums and structs that can grow are `#[non_exhaustive]`: `State`, `ErrorKind`, `Transport`, `masque::HttpMode`, `device::TrySendError`, `Config`, `Backoff`, `masque::Config`, `Event`, `Network`, `Path`, `Stats` and `credential::Grant`. Adding a variant or a field is then not a breaking change. For a caller it means two things:
 
 - A `match` on one of the enums needs a wildcard arm.
 - The structs can't be written as literals outside the crate. `Config`, `Backoff`, `masque::Config`, `Network` and `Path` have `new` and, where they have optional parts, `with_` methods. The SDK makes `Event`, `Stats` and `Grant`. Fields stay public to read and to set.
@@ -308,7 +308,7 @@ Both transports try every address the endpoint resolves to, in order, within the
 
 ### Configuration
 
-`masque::Config` has the contract's fields: `authority` and `vpc` (required), `endpoint`, `server_name`, `root_cas_pem`, `transport` (a `TransportMode`: `Auto`, `H3`, `H2`), and `h3_retry` (`Some(duration)`, 30 s by default, or `None` to never move back). It adds `dial_timeout` (15 s), which bounds the connection and the request. `Config::new(authority, vpc)` takes the required fields, and `with_endpoint`, `with_server_name`, `with_root_cas_pem`, `with_transport`, `with_h3_retry` and `with_dial_timeout` set the rest.
+`masque::Config` has the contract's fields: `authority` and `vpc` (required), `endpoint`, `server_name`, `root_cas_pem`, `http` (a `HttpMode`: `Auto`, `H3`, `H2`; the contract called it `transport` before 0.2), and `h3_retry` (`Some(duration)`, 30 s by default; `None`, or a zero duration, never moves back). It adds `dial_timeout` (15 s), which bounds the connection and the request. `Config::new(authority, vpc)` takes the required fields, and `with_endpoint`, `with_server_name`, `with_root_cas_pem`, `with_http`, `with_h3_retry` and `with_dial_timeout` set the rest.
 
 `Client::new` validates the configuration and builds from it everything a dial needs (the request URI, the VPC header value, the TLS server name, the root store), so a configuration that passes can't fail a dial by itself. Any failure is `InvalidConfig` (CORE-01, MASQUE-01):
 
@@ -316,11 +316,11 @@ Both transports try every address the endpoint resolves to, in order, within the
 - The VPC is `namespace/name`, both parts non-empty, in visible ASCII: no whitespace and no control characters.
 - The server name, when set, is an IP address or a DNS name.
 - The root CAs are PEM that parses, holds at least one certificate, and whose certificates are usable as trust anchors.
-- The dial timeout, and `h3_retry` when set, are more than zero. The backoff's `initial` is more than zero and its `max` at least `initial`.
+- The dial timeout is more than zero. (An `h3_retry` of zero is not an error: it turns the move back off.) The backoff's `initial` is more than zero and its `max` at least `initial`.
 
 ### The request
 
-One function builds the request for both transports, so the header set can't drift between them. It sets `:method CONNECT`, `:protocol connect-ip`, `:scheme https`, `:authority`, `:path /.well-known/masque/ip/*/*/`, `capsule-protocol: ?1`, `authorization: Bearer …`, `galactic-vpc`, `galactic-contract-version: 0.1` and `galactic-sdk-version`. The `authorization` value is a `HeaderValue` marked sensitive, so `http` and `h2` leave it out of their `Debug` output and HPACK never indexes it.
+One function builds the request for both transports, so the header set can't drift between them. It sets `:method CONNECT`, `:protocol connect-ip`, `:scheme https`, `:authority`, `:path /.well-known/masque/ip/*/*/`, `capsule-protocol: ?1`, `authorization: Bearer …`, `galactic-vpc`, `galactic-contract-version: 0.2`, `galactic-client-id` and `galactic-sdk-version`. The client ID is 16 random bytes in unpadded base64url, made once when the client is created (`Config::resolve`, which `Client::new` calls once) and sent on every session, so the provider can tell this client's new session from another client's. The `authorization` value is a `HeaderValue` marked sensitive, so `http` and `h2` leave it out of their `Debug` output and HPACK never indexes it.
 
 ### Refusals
 
@@ -376,7 +376,11 @@ attempt (Auto):
                                other failure ─► stay on h2, double the wait
 ```
 
-The move swaps the session the tunnel's forwarding loop sends through. One loop reads the device for both sessions, so no packet is read twice or lost on the client side. A packet still waiting on the HTTP/2 session goes over the new one instead. The provider ends the HTTP/2 session once it admits HTTP/3. If the HTTP/2 session ends while the move is under way and the HTTP/3 session doesn't follow within a 5 s handoff grace, the tunnel ends and the client reconnects (MASQUE-11, MASQUE-12).
+The move swaps the session the tunnel's forwarding loop sends through. One loop reads the device for both sessions, so no packet is read twice or lost on the client side. A packet still waiting on the HTTP/2 session goes over the new one instead. The provider ends the HTTP/2 session once it admits HTTP/3. The provider ends the HTTP/2 session with a `SESSION_END` of reason 3 as it admits the new one. However the old session ends during a move (reason 3, reason 0, an unknown reason, no `SESSION_END`, or a reset), the move goes on, except with reason 1, which ends the run with `Replaced`, or reason 2, which abandons the move and is handled as reason 2 is anywhere (SESSION-01, SESSION-10, SESSION-11). If the old session has ended and the HTTP/3 session doesn't follow within a 5 s handoff grace, or the move fails, the tunnel ends and the client reconnects with backoff (SESSION-05, MASQUE-11, MASQUE-12). A move's new session that is refused, assigns no prefix or ends otherwise only fails the move and keeps the old session (SESSION-12). Three things end the tunnel instead: the new session refused with 401 or 403, the new session ending with reason 2 (SESSION-13), and the new session ending with reason 1.
+
+### Ending a session
+
+`read_capsules` reads the provider's `SESSION_END` capsule (type `0x67616c02`, sent as an 8-byte varint) and, when the stream then closes cleanly, ends the session with `Error::session_ended(reason)`. A reset stream loses the capsule, as the contract says. The reason selects the error: 1 is `Replaced` (terminal), 2 is `CredentialRefused`, and 0, 3 and any other reason, or none, are transient. The client treats reason 2 as the contract says (SESSION-02): it reports `down`, takes the credential again, and reconnects at once only when the session had reached `up` and the credential differs; otherwise it waits out the backoff. A session ended with an error the provider decided, such as a reason 1 or 2, does not fall back to the other HTTP version.
 
 ## Devices
 
@@ -420,7 +424,7 @@ The SDK never logs a credential, a grant or an authorization header, by construc
 
 `datum-connect-ffi` builds the shared library as a `cdylib` (`libdatum_connect.so`, `libdatum_connect.dylib`, `datum_connect.dll`) and `libdatum_connect.a` as a `staticlib` for iOS and static linking. It exposes `datum_connect.h`. The header is generated by `cbindgen`, checked in, and compared in CI, so a change to the ABI shows in review. Every name in it starts with `datum_connect_` or `DATUM_CONNECT_`.
 
-`build.rs` names the shared library for the platform's loader. On Linux the SONAME is `libdatum_connect.so.1`, where 1 is `DATUM_CONNECT_ABI_VERSION`, so a program linked against one ABI version never loads another. A release archive holds the library under that name, with `libdatum_connect.so` as the link a linker uses. On macOS the install name is `@rpath/libdatum_connect.dylib`. Android keeps the plain name, because its linker loads libraries by file name.
+`build.rs` names the shared library for the platform's loader. On Linux the SONAME is `libdatum_connect.so.2`, where 2 is `DATUM_CONNECT_ABI_VERSION`, so a program linked against one ABI version never loads another. A release archive holds the library under that name, with `libdatum_connect.so` as the link a linker uses. On macOS the install name is `@rpath/libdatum_connect.dylib`. Android keeps the plain name, because its linker loads libraries by file name.
 
 ### Principles
 
@@ -516,7 +520,7 @@ typedef void (*datum_connect_log_fn)(void *user_data, uint32_t level,
 
 `target` and `message` are not NUL-terminated, so a binding must take them as a pointer and a length: in ctypes, `POINTER(c_char)` and never `c_char_p`. The callback runs on whichever thread logged the record, a library thread or the application's own inside a library call, and may run on several at once. Replacing or clearing it waits for the calls in progress on other threads to return, except when the call comes from inside a log callback.
 
-`datum_connect_contract_version()` returns `"0.1"` and `datum_connect_sdk_version()` returns the crate version, both as static strings. `datum_connect_abi_version()` returns the ABI number the library was built with, which the header has as `DATUM_CONNECT_ABI_VERSION`. Adding functions keeps it; changing or removing one increments it, and with it the number in the Linux SONAME.
+`datum_connect_contract_version()` returns `"0.2"` and `datum_connect_sdk_version()` returns the crate version, both as static strings. `datum_connect_abi_version()` returns the ABI number the library was built with, which the header has as `DATUM_CONNECT_ABI_VERSION`. Adding functions keeps it; changing or removing one increments it, and with it the number in the Linux SONAME.
 
 ### Using it from Python and Node.js
 
@@ -550,6 +554,9 @@ Language packages (`pyo3`/`maturin`, `napi-rs`) are a separate decision. They wo
 | Rotate the token                                              | `rotate_token(new)`; open sessions stay                                                                    |
 | End the open session                                          | `end_session()`                                                                                            |
 | One session per connector                                     | admitting a new one ends the old one                                                                       |
+| End the open session, with or without a `SESSION_END` reason, with a clean close or a reset | `end_session()`, `end_session_with(reason)`, `end_session_raw(value, reset)`                              |
+| End the old session when a new one for the connector is admitted: reason 3 for the same `galactic-client-id`, else reason 1 | automatic, on admission                                                                                     |
+| Assign a different prefix to later sessions only              | `assign_later(prefix)`                                                                                     |
 | Report admitted transports in order                           | `admitted() -> Vec<Transport>`                                                                             |
 | Supported contract versions; report version headers           | `ProviderOptions { contract_versions }`, `requests() -> Vec<RequestRecord>`, `request_log() -> RequestLog` |
 
@@ -573,9 +580,9 @@ The `testprovider` binary wraps it with a small control protocol over stdin (one
 
 Every contract scenario has a Rust test named after its ID (`core_07_refused_credential_refetched_once_and_tried_at_once`). Scenarios run against the test provider, with time-dependent values shortened through the `test-hooks` feature (stable window, assignment wait, handoff grace) or through public config (`Backoff`, `h3_retry`). Tests never sleep to wait for a state. They wait on events with a deadline.
 
-`contract.md` is a copy of the contract at the enhancements commit that `src/contract.rs` pins (`REVISION`), and its Conformance section is where the 60 scenario IDs of contract version 0.1 come from. `tests/coverage.rs` is the gate. It fails if an ID has no test that runs, if a function named after an ID is not a real test (it has no `#[test]` or `#[tokio::test]`), if a test names an ID that the contract doesn't have, or if the copy's contract version isn't `CONTRACT_VERSION`. An ignored test counts only for an ID listed in `contract::BLOCKED`, and such a scenario is reported as blocked, never as passed. To move to a new contract revision, replace the copy, update `REVISION` (and `CONTRACT_VERSION` when the version changes), and add or rename the tests of the scenarios that changed. The suite is what lets a release claim a contract version.
+`contract.md` and `transports/masque.md` are copies of the contract and its MASQUE transport document at the enhancements commit that `src/contract.rs` pins (`REVISION`), and their Conformance sections are where the 75 scenario IDs of contract version 0.2 come from: CORE, CRED, SESSION and DEV in the contract, MASQUE in the transport document. `tests/coverage.rs` is the gate. It fails if an ID has no test that runs, if a function named after an ID is not a real test (it has no `#[test]` or `#[tokio::test]`), if a test names an ID that the contract doesn't have, or if the copy's contract version isn't `CONTRACT_VERSION`. An ignored test counts only for an ID listed in `contract::BLOCKED`, and such a scenario is reported as blocked, never as passed. To move to a new contract revision, replace the copy, update `REVISION` (and `CONTRACT_VERSION` when the version changes), and add or rename the tests of the scenarios that changed. The suite is what lets a release claim a contract version.
 
-CORE-12 (`Replaced`) is the one blocked scenario. It can't run against any provider yet: the contract doesn't define how a provider signals a replaced session, and this SDK doesn't invent a wire signal for it. The client's handling of `Replaced` (terminal state, the run ends with `Replaced`) is tested with the fake tunnel, and the end-to-end scenario is an ignored test that `BLOCKED` lists. See [Open questions](#open-questions).
+No scenario is blocked: version 0.2 defines the `SESSION_END` capsule, so CORE-12 (`Replaced`) runs end to end, against a provider that ends the session with reason 1 and against a second client that takes over the connector. `contract::BLOCKED` is empty, and stays as the place to list a scenario that can't run yet.
 
 `task conformance` runs the suite and writes each scenario's result, with the tests behind it, to `conformance-report.md`. It fails when any test fails or a scenario that isn't blocked has no test that ran and passed. `task conformance:contract` checks that `contract.md` is the upstream document at `REVISION`. The Conformance workflow (`.github/workflows/conformance.yaml`) runs both on every pull request and push to `main`, puts the report in the run's summary, and uploads it with the raw `cargo test` output.
 
@@ -671,8 +678,7 @@ Each dependency is checked for maintenance and license when it is added, and pin
 
 These come from the contract, wait on something outside this repository, or are not built yet:
 
-1. **Replaced sessions** (contract open question 1). The provider can't yet say why it ended a session. Until the contract defines the signal, a replaced session looks like a dropped one and reconnects, and CORE-12 stays blocked end to end.
-2. **Userspace mode** (contract open question 2). Not implemented. The likely design is a `smoltcp` stack behind a `Device`, with `connect`/`listen` APIs. It waits for its part of the contract.
+1. **Userspace mode** (contract open question 1). Not implemented. The likely design is a `smoltcp` stack behind a `Device`, with `connect`/`listen` APIs. It waits for its part of the contract.
 3. **Backoff jitter.** The contract defines exponential growth without jitter. Without it, clients cut off together reconnect in step after a provider outage. Adding jitter is a contract change, proposed separately, and not done here unilaterally.
 4. **HTTP/2 packet limit.** The 1500-byte limit is not in the contract yet. It should be confirmed against the provider and written into the contract's Packets section.
 5. **Android trust store.** `rustls-platform-verifier` must be initialized from the app's JVM on Android, and the C library doesn't expose that initialization. Until it does, an Android caller sets `datum_connect_config_set_root_ca_pem`.

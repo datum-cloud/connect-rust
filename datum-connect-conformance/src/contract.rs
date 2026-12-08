@@ -5,10 +5,11 @@
 //! The SDK contract this suite checks, at a pinned revision, and the rules
 //! that tie its conformance scenarios to the tests that prove them.
 //!
-//! `contract.md` at the crate root is a copy of the contract at
-//! [`REVISION`]. `task conformance:contract` checks that the copy matches
-//! the upstream document, and `tests/coverage.rs` checks the tests against
-//! the copy. Moving the pin means replacing the copy, updating
+//! `contract.md` and `transports/masque.md` at the crate root are copies of
+//! the contract and its MASQUE transport document at [`REVISION`]; the
+//! contract's scenarios are in both. `task conformance:contract` checks
+//! that the copies match the upstream documents, and `tests/coverage.rs`
+//! checks the tests against the copies. Moving the pin means replacing the copy, updating
 //! [`REVISION`], and adding or renaming the tests of the scenarios that
 //! changed.
 //!
@@ -19,7 +20,7 @@
 /// The literal behind [`REVISION`], so the URLs can be built with `concat!`.
 macro_rules! revision {
     () => {
-        "1f635f65b2e8aaac49bb3c187aec39b94cd3163f"
+        "7d0fadfd64383b2358d0bd5ea03da0ae73d1c473"
     };
 }
 
@@ -41,16 +42,30 @@ pub const RAW_URL: &str = concat!(
     "/enhancements/networking/connectors/sdks/contract.md"
 );
 
+/// The MASQUE transport document at [`REVISION`], as a page on GitHub.
+pub const MASQUE_URL: &str = concat!(
+    "https://github.com/datum-cloud/enhancements/blob/",
+    revision!(),
+    "/enhancements/networking/connectors/sdks/transports/masque.md"
+);
+
+/// The MASQUE transport document at [`REVISION`], as plain text.
+pub const MASQUE_RAW_URL: &str = concat!(
+    "https://raw.githubusercontent.com/datum-cloud/enhancements/",
+    revision!(),
+    "/enhancements/networking/connectors/sdks/transports/masque.md"
+);
+
 /// The vendored copy of the contract at [`REVISION`].
 pub const TEXT: &str = include_str!("../contract.md");
 
+/// The vendored copy of the MASQUE transport document at [`REVISION`].
+pub const MASQUE_TEXT: &str = include_str!("../transports/masque.md");
+
 /// Scenarios that can't run against any provider yet, each with the reason.
 /// Each has an ignored test, and the coverage gate and the report count it
-/// as blocked, never as passed.
-pub const BLOCKED: &[(&str, &str)] = &[(
-    "CORE-12",
-    "the contract doesn't define how a provider signals a replaced session (contract open question 1)",
-)];
+/// as blocked, never as passed. Version 0.2 blocks none.
+pub const BLOCKED: &[(&str, &str)] = &[];
 
 /// The reason a scenario is blocked, if [`BLOCKED`] lists it.
 pub fn blocked(id: &str) -> Option<&'static str> {
@@ -66,9 +81,12 @@ pub struct Scenario {
     pub text: String,
 }
 
-/// The scenarios of the vendored contract, in document order.
+/// The scenarios of the vendored contract and its MASQUE transport
+/// document, in that order and in document order.
 pub fn scenarios() -> Vec<Scenario> {
-    parse_scenarios(TEXT)
+    let mut all = parse_scenarios(TEXT);
+    all.extend(parse_scenarios(MASQUE_TEXT));
+    all
 }
 
 /// The scenarios in the `## Conformance` section of a contract document, in
@@ -117,7 +135,7 @@ pub fn scenario_id(test_name: &str) -> Option<String> {
     let name = test_name.rsplit("::").next().unwrap_or(test_name);
     let mut parts = name.splitn(3, '_');
     let (area, num) = (parts.next()?, parts.next()?);
-    (["core", "cred", "masque", "dev"].contains(&area)
+    (["core", "cred", "session", "masque", "dev"].contains(&area)
         && num.len() == 2
         && num.chars().all(|c| c.is_ascii_digit()))
     .then(|| format!("{}-{num}", area.to_uppercase()))
@@ -169,6 +187,7 @@ mod tests {
     fn maps_test_names_to_ids() {
         assert_eq!(scenario_id("core_07_refused").as_deref(), Some("CORE-07"));
         assert_eq!(scenario_id("masque_19").as_deref(), Some("MASQUE-19"));
+        assert_eq!(scenario_id("session_04_x").as_deref(), Some("SESSION-04"));
         assert_eq!(scenario_id("mod::dev_01_x").as_deref(), Some("DEV-01"));
         assert_eq!(scenario_id("core_7_x"), None);
         assert_eq!(scenario_id("smoke_01_x"), None);
@@ -179,5 +198,6 @@ mod tests {
     fn urls_name_the_pinned_revision() {
         assert_eq!(REVISION.len(), 40);
         assert!(URL.contains(REVISION) && RAW_URL.contains(REVISION));
+        assert!(MASQUE_URL.contains(REVISION) && MASQUE_RAW_URL.contains(REVISION));
     }
 }

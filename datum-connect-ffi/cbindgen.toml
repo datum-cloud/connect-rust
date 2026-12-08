@@ -68,4 +68,4 @@ parse_deps = false
 rename_variants = "None"
 
 [export]
-include = ["datum_connect_log_level", "datum_connect_transport_mode"]
+include = ["datum_connect_log_level", "datum_connect_http_mode"]

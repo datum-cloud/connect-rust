@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
 
-A Rust implementation of the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.1, and a C library built from it that other languages can load.
+A Rust implementation of the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.2, and a C library built from it that other languages can load.
 
 The SDK connects an application or a device outside Datum's platform to a Galactic VPC (gVPC) through a MASQUE CONNECT-IP tunnel (RFC 9484), over HTTP/3 with fallback to HTTP/2. It keeps the tunnel up, reports its state, and hands the caller the network to apply.
 
@@ -61,11 +61,11 @@ client.run(device).await
 
 [`datum-connect/examples`](datum-connect/examples) has two runnable programs built this way: `tunnel`, a VPN-style client on a TUN interface, and `probe`, which pings a gVPC address over a packet I/O device without privileges.
 
-`Config::new` and `masque::Config::new` take the required parts, and `with_` methods set the rest: `with_endpoint`, `with_server_name`, `with_root_cas_pem`, `with_transport`, `with_h3_retry` and `with_dial_timeout` on the MASQUE configuration, `with_backoff` on the client's. `Client::new` checks the configuration and fails with `ErrorKind::InvalidConfig`: the authority and the endpoint are `host` or `host:port`, where the host is an IP address or a DNS name (an IPv6 address in brackets), the VPC is `namespace/name` in visible ASCII, and the root CAs are PEM that holds at least one usable certificate.
+`Config::new` and `masque::Config::new` take the required parts, and `with_` methods set the rest: `with_endpoint`, `with_server_name`, `with_root_cas_pem`, `with_http`, `with_h3_retry` and `with_dial_timeout` on the MASQUE configuration, `with_backoff` on the client's. `Client::new` checks the configuration and fails with `ErrorKind::InvalidConfig`: the authority and the endpoint are `host` or `host:port`, where the host is an IP address or a DNS name (an IPv6 address in brackets), the VPC is `namespace/name` in visible ASCII, and the root CAs are PEM that holds at least one usable certificate.
 
 A run starts when `client.run(device)` is called, not when its future is first polled, so `client.stop()` ends a run that was spawned and has not started yet. The future forwards the packets itself: once it completes or is dropped, the client touches the device no more.
 
-The SDK's public enums and structs are `#[non_exhaustive]`, so a release can add a state, an error kind or a field without breaking callers. A `match` on `State`, `ErrorKind`, `Transport`, `masque::TransportMode` or `device::TrySendError` needs a wildcard arm. The structs can't be written as literals: `Config`, `Backoff`, `masque::Config`, `Network` and `Path` have `new`, and the SDK makes `Event`, `Stats` and `credential::Grant`. Their fields stay public to read and set.
+The SDK's public enums and structs are `#[non_exhaustive]`, so a release can add a state, an error kind or a field without breaking callers. A `match` on `State`, `ErrorKind`, `Transport`, `masque::HttpMode` or `device::TrySendError` needs a wildcard arm. The structs can't be written as literals: `Config`, `Backoff`, `masque::Config`, `Network` and `Path` have `new`, and the SDK makes `Event`, `Stats` and `credential::Grant`. Their fields stay public to read and set.
 
 Devices are a TUN interface the SDK creates (`Device::tun`), a TUN file descriptor an OS VPN framework hands over (`Device::from_fd`), or packet I/O where the application passes packets in and out (`Device::packets`). The client never changes the host: with the `netconfig` feature on Linux, `netconfig::apply` sets the interface's MTU, address and routes.
 

@@ -215,10 +215,12 @@ tasks:
 
   conformance:contract:
     desc: >-
-      Check that datum-connect-conformance/contract.md is the SDK contract
-      at the revision the suite pins
+      Check that datum-connect-conformance/contract.md and
+      transports/masque.md are the SDK contract and its MASQUE transport
+      document at the revision the suite pins
     cmds:
       - curl -fsSL "$(cargo run --locked -q -p datum-connect-conformance --bin conformance-report -- --contract-url)" | cmp - datum-connect-conformance/contract.md
+      - curl -fsSL "$(cargo run --locked -q -p datum-connect-conformance --bin conformance-report -- --masque-url)" | cmp - datum-connect-conformance/transports/masque.md
 
   ##
   ## Examples

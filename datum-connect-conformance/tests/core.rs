@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use datum_connect::credential::{BearerToken, BoxFuture, Callback, CredentialSource, File, Static};
-use datum_connect::masque::{self, TransportMode};
+use datum_connect::masque::{self, HttpMode};
 use datum_connect::{Backoff, Client, Config, Device, Error, ErrorKind, Events, State, Transport};
 use datum_connect_conformance::RequestLog;
 
@@ -60,7 +60,7 @@ async fn core_01_missing_or_malformed_config_fails() {
         (masque::Config::new(p.authority(), "ns/v\npc"), backoff()),
         (
             {
-                let mut c = masque_config(&p, TransportMode::Auto);
+                let mut c = masque_config(&p, HttpMode::Auto);
                 c.authority = "not an authority".into();
                 c.server_name = Some("localhost".into());
                 c
@@ -69,14 +69,14 @@ async fn core_01_missing_or_malformed_config_fails() {
         ),
         (
             {
-                let mut c = masque_config(&p, TransportMode::Auto);
+                let mut c = masque_config(&p, HttpMode::Auto);
                 c.root_cas_pem = Some(b"garbage".to_vec());
                 c
             },
             backoff(),
         ),
         (
-            masque_config(&p, TransportMode::Auto),
+            masque_config(&p, HttpMode::Auto),
             Backoff::new(Duration::ZERO, Duration::ZERO),
         ),
     ];
@@ -94,7 +94,7 @@ async fn core_01_missing_or_malformed_config_fails() {
 
 #[tokio::test]
 async fn core_02_state_and_network_follow_transitions() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     assert!(matches!(h.client.state(), State::Down | State::Connecting));
     let c = h.wait(State::Connecting).await;
     assert!(c.network.is_none() && c.error.is_none());
@@ -116,7 +116,7 @@ async fn core_02_state_and_network_follow_transitions() {
 async fn core_03_transient_failure_reconnects_with_backoff() {
     let p = provider().await;
     p.refuse(Some((500, vec![])));
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let backoff = Backoff::new(Duration::from_millis(100), Duration::from_millis(800));
     let mut h = Harness::with_backoff(p, cfg, cred, backoff);
@@ -136,7 +136,7 @@ async fn core_03_transient_failure_reconnects_with_backoff() {
 
 #[tokio::test]
 async fn core_04_backoff_grows_while_tunnels_drop_soon_after_up() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     let mut waits = Vec::new();
     for i in 0..4 {
         h.wait(State::Up).await;
@@ -156,7 +156,7 @@ async fn core_04_backoff_grows_while_tunnels_drop_soon_after_up() {
 #[tokio::test]
 async fn core_05_backoff_resets_after_stable_tunnel() {
     let p = provider().await;
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let backoff = Backoff::new(Duration::from_millis(50), Duration::from_secs(30));
     let mut h = Harness::with_backoff(p, cfg, cred, backoff);
@@ -184,7 +184,7 @@ async fn core_05_backoff_resets_after_stable_tunnel() {
 async fn core_06_stable_window_counts_from_first_up() {
     let p = provider().await;
     p.refuse(Some((500, vec![])));
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let backoff = Backoff::new(Duration::from_millis(50), Duration::from_millis(1600));
     let mut h = Harness::with_backoff(p, cfg, cred, backoff);
@@ -226,7 +226,7 @@ async fn core_06_stable_window_counts_from_first_up() {
 async fn core_07_refused_credential_refetched_once_and_tried_at_once() {
     let p = provider().await;
     let (source, calls) = counting(vec!["stale".into(), p.token()]);
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with_backoff(p, cfg, source, long_backoff());
     h.wait(State::Up).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -272,7 +272,7 @@ async fn core_08_rotated_credential_picked_up_after_refusal() {
         log: p.request_log(),
         rewritten: rewritten.clone(),
     });
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with(p, cfg, source);
     h.wait(State::Up).await;
     h.provider.rotate_token("rotated-token");
@@ -293,7 +293,7 @@ async fn core_08_rotated_credential_picked_up_after_refusal() {
 #[tokio::test]
 async fn core_09_same_credential_after_refusal_revokes() {
     let p = provider().await;
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with(p, cfg, Arc::new(Static::new("wrong").unwrap()));
     let e = h.wait(State::Revoked).await;
     assert_eq!(e.error.unwrap().kind(), &ErrorKind::Revoked);
@@ -305,7 +305,7 @@ async fn core_09_same_credential_after_refusal_revokes() {
 async fn core_10_fresh_credential_refused_too_revokes() {
     let p = provider().await;
     let (source, calls) = counting(vec!["wrong-1".into(), "wrong-2".into()]);
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with(p, cfg, source);
     h.wait(State::Revoked).await;
     assert_eq!(h.result().await.unwrap_err().kind(), &ErrorKind::Revoked);
@@ -315,7 +315,7 @@ async fn core_10_fresh_credential_refused_too_revokes() {
 
 #[tokio::test]
 async fn core_11_revoked_credential_ends_run() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
     h.provider.rotate_token("someone-else");
     h.provider.end_session();
@@ -330,15 +330,46 @@ async fn core_11_revoked_credential_ends_run() {
 }
 
 #[tokio::test]
-#[ignore = "blocked: the contract does not yet define how a provider signals a replaced session (contract open question 1); the client's handling of Replaced is covered by datum-connect's unit test core_12_replaced_and_13_terminal_state_stays"]
 async fn core_12_replaced_session_ends_run() {
-    panic!("blocked on the contract");
+    // The provider says, with a `SESSION_END`, that another client took
+    // over.
+    for mode in [HttpMode::H3, HttpMode::H2] {
+        let mut h = Harness::new(mode).await;
+        h.wait(State::Up).await;
+        assert!(
+            h.provider
+                .end_session_with(datum_connect_conformance::provider::SESSION_END_REPLACED)
+        );
+        let e = h.wait(State::Replaced).await;
+        assert_eq!(e.error.unwrap().kind(), &ErrorKind::Replaced);
+        assert_eq!(h.result().await.unwrap_err().kind(), &ErrorKind::Replaced);
+        assert_eq!(h.client.state(), State::Replaced);
+        // The run ended: no second session.
+        assert_eq!(h.provider.requests().len(), 1, "{mode:?}");
+    }
+
+    // And for real: a second client takes over the connector, so the
+    // provider ends the first one's session as another client's.
+    let mut h = Harness::new(HttpMode::H2).await;
+    h.wait(State::Up).await;
+    let cred = Arc::new(Static::new(h.provider.token()).unwrap());
+    let other = Client::new(Config::new(masque_config(&h.provider, HttpMode::H2), cred)).unwrap();
+    let (dev, _tx, _rx) = Device::packets(8);
+    let run = {
+        let c = other.clone();
+        tokio::spawn(async move { c.run(dev).await })
+    };
+    h.wait(State::Replaced).await;
+    assert_eq!(h.result().await.unwrap_err().kind(), &ErrorKind::Replaced);
+    until("the other client to come up", || other.state() == State::Up).await;
+    other.stop();
+    run.await.unwrap().unwrap();
 }
 
 #[tokio::test]
 async fn core_13_terminal_state_stays_after_run_ends() {
     let p = provider().await;
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with(p, cfg, Arc::new(Static::new("wrong").unwrap()));
     h.wait(State::Revoked).await;
     h.result().await.unwrap_err();
@@ -371,7 +402,7 @@ async fn core_14_credential_source_failure_retried_with_backoff() {
             }
         }
     }));
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with(p, cfg, source);
     let d = h.wait(State::Down).await;
     let error = d.error.unwrap();
@@ -393,7 +424,7 @@ async fn core_14_credential_source_failure_retried_with_backoff() {
 async fn core_15_no_credential_is_a_source_failure_also_on_refetch() {
     let p = provider().await;
     let (source, calls) = counting(vec!["".into(), "stale".into(), " ".into(), p.token()]);
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with(p, cfg, source);
     // The empty first credential fails before any request.
     h.wait(State::Down).await;
@@ -417,7 +448,7 @@ async fn core_15_no_credential_is_a_source_failure_also_on_refetch() {
 async fn core_16_stop_during_backoff_is_prompt() {
     let p = provider().await;
     p.refuse(Some((500, vec![])));
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with_backoff(p, cfg, cred, long_backoff());
     h.wait(State::Down).await;
@@ -432,7 +463,7 @@ async fn core_16_stop_during_backoff_is_prompt() {
 async fn core_17_stop_during_credential_fetch() {
     let p = provider().await;
     let source = Arc::new(Callback::new(std::future::pending));
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let mut h = Harness::with(p, cfg, source);
     h.wait(State::Connecting).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -443,7 +474,7 @@ async fn core_17_stop_during_credential_fetch() {
 
 #[tokio::test]
 async fn core_18_stop_while_up() {
-    let mut h = Harness::new(TransportMode::Auto).await;
+    let mut h = Harness::new(HttpMode::Auto).await;
     h.wait(State::Up).await;
     assert!(h.provider.has_session());
     h.client.stop();
@@ -463,7 +494,7 @@ async fn stop_before_the_run_is_first_polled_ends_it() {
     let p = provider().await;
     let client = Client::new(
         Config::new(
-            masque_config(&p, TransportMode::H2),
+            masque_config(&p, HttpMode::H2),
             Arc::new(Static::new(p.token()).unwrap()),
         )
         .with_backoff(backoff()),
@@ -504,7 +535,7 @@ async fn stop_before_the_run_is_first_polled_ends_it() {
 #[tokio::test]
 async fn core_19_network_change_ends_tunnel_and_reconnects_at_once() {
     let p = provider().await;
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with_backoff(p, cfg, cred, long_backoff());
     h.wait(State::Up).await;
@@ -524,7 +555,7 @@ async fn core_19_network_change_ends_tunnel_and_reconnects_at_once() {
 async fn core_20_network_change_cuts_backoff_short() {
     let p = provider().await;
     p.refuse(Some((500, vec![])));
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with_backoff(p, cfg, cred, long_backoff());
     h.wait(State::Down).await;
@@ -541,7 +572,7 @@ async fn core_21_network_change_while_not_running_does_nothing() {
     let p = provider().await;
     let client = Client::new(
         Config::new(
-            masque_config(&p, TransportMode::H2),
+            masque_config(&p, HttpMode::H2),
             Arc::new(Static::new(p.token()).unwrap()),
         )
         .with_backoff(backoff()),
@@ -561,7 +592,7 @@ async fn core_21_network_change_while_not_running_does_nothing() {
 
 #[tokio::test]
 async fn core_22_concurrent_network_changes_count_as_one() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
     let threads: Vec<_> = (0..16)
         .map(|_| {
@@ -582,7 +613,7 @@ async fn core_22_concurrent_network_changes_count_as_one() {
 async fn core_23_slow_reader_loses_oldest_events() {
     let p = provider().await;
     p.refuse(Some((500, vec![])));
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     // Subscribed before the run's task first runs, like `h.events`: both
@@ -623,7 +654,7 @@ async fn core_23_slow_reader_loses_oldest_events() {
 async fn core_24_slow_reader_still_sees_up_after_many_failures() {
     let p = provider().await;
     p.refuse(Some((500, vec![])));
-    let cfg = masque_config(&p, TransportMode::H2);
+    let cfg = masque_config(&p, HttpMode::H2);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     let mut lagging = h.client.events();
@@ -643,7 +674,7 @@ async fn core_24_slow_reader_still_sees_up_after_many_failures() {
 
 #[tokio::test]
 async fn core_25_counters_count_traffic_and_reconnects() {
-    let mut h = Harness::new(TransportMode::H2).await;
+    let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
     for _ in 0..3 {
         h.send(DST, 100, 64).await;
@@ -668,7 +699,7 @@ async fn core_25_counters_count_traffic_and_reconnects() {
 async fn core_26_fallback_path_reports_fallback() {
     let p = provider().await;
     p.set_h3(datum_connect_conformance::H3Mode::Unanswered);
-    let cfg = masque_config(&p, TransportMode::Auto);
+    let cfg = masque_config(&p, HttpMode::Auto);
     let cred = Arc::new(Static::new(p.token()).unwrap());
     let mut h = Harness::with(p, cfg, cred);
     let e = h.wait(State::Fallback).await;

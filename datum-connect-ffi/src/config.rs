@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use sdk::Backoff;
-use sdk::masque::{self, TransportMode};
+use sdk::masque::{self, HttpMode};
 
 use crate::base::datum_connect_status::{self, *};
 use crate::util::{Fail, R, bytes_in, free, guard, handle, lock, out, str_in};
@@ -17,7 +17,7 @@ use crate::util::{Fail, R, bytes_in, free, guard, handle, lock, out, str_in};
 /// Which HTTP versions the tunnel uses.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum datum_connect_transport_mode {
+pub enum datum_connect_http_mode {
     /// HTTP/3, falling back to HTTP/2. The default.
     DATUM_CONNECT_MODE_AUTO = 0,
     /// HTTP/3 only.
@@ -152,23 +152,23 @@ pub unsafe extern "C" fn datum_connect_config_set_root_ca_pem(
     }
 }
 
-/// Which HTTP versions to use: a `datum_connect_transport_mode`.
+/// Which HTTP versions to use: a `datum_connect_http_mode`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn datum_connect_config_set_transport(
+pub unsafe extern "C" fn datum_connect_config_set_http(
     config: *mut datum_connect_config,
     mode: u32,
 ) -> datum_connect_status {
     // SAFETY: handle contract.
     unsafe {
         edit(config, |m, _| {
-            m.transport = match mode {
-                0 => TransportMode::Auto,
-                1 => TransportMode::H3,
-                2 => TransportMode::H2,
+            m.http = match mode {
+                0 => HttpMode::Auto,
+                1 => HttpMode::H3,
+                2 => HttpMode::H2,
                 _ => {
                     return Err(Fail::new(
                         DATUM_CONNECT_ERR_INVALID_ARGUMENT,
-                        format!("unknown transport mode {mode}"),
+                        format!("unknown HTTP mode {mode}"),
                     ));
                 }
             };
