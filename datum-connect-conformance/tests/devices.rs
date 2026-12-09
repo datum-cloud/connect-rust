@@ -16,7 +16,7 @@ use common::*;
 use datum_connect::credential::Static;
 use datum_connect::masque::HttpMode;
 use datum_connect::{Client, Config, Device, ErrorKind, State};
-use datum_connect_conformance::provider::wire;
+use datum_connect_conformance::provider::{SESSION_END_REPLACED, wire};
 
 /// The payload size of the packets DEV-01 sends, and the bytes one takes
 /// on an HTTP/2 stream: a DATAGRAM capsule's type, two-byte length and
@@ -113,6 +113,63 @@ async fn packets_queued_while_down_reach_the_next_tunnel() {
     assert_eq!(&got[8..24], &sent[24..40]);
     assert_eq!(h.provider.received().len(), 1);
     h.stop().await;
+}
+
+/// Fills a one-packet device queue the application doesn't read, then has
+/// the provider send a second packet, which waits for room.
+async fn fill_the_queue(h: &Harness) {
+    assert!(h.provider.inject(wire::ipv6_packet(DST, SRC, 100, 64)));
+    assert!(h.provider.inject(wire::ipv6_packet(DST, SRC, 101, 64)));
+    until("the first packet", || h.client.stats().packets_in == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+// A session the provider ends with reason 1 reports `replaced` while a
+// packet from it still waits for room in the device's queue.
+#[tokio::test]
+async fn replaced_is_reported_while_the_device_is_full() {
+    for mode in [HttpMode::H3, HttpMode::H2] {
+        let mut h = Harness::with_queue(mode, 1).await;
+        h.wait(State::Up).await;
+        fill_the_queue(&h).await;
+        assert!(h.provider.end_session_with(SESSION_END_REPLACED));
+        let e = h.wait(State::Replaced).await;
+        assert_eq!(e.error.unwrap().kind(), &ErrorKind::Replaced);
+        assert_eq!(h.result().await.unwrap_err().kind(), &ErrorKind::Replaced);
+        // The queue still holds the first packet; the second never came.
+        assert_eq!(h.rx.try_recv().map(|p| p.len()), Some(100), "{mode:?}");
+        assert!(h.rx.try_recv().is_none(), "{mode:?}");
+        assert_eq!(h.client.stats().packets_in, 1);
+    }
+}
+
+// A packet waiting for room in the device's queue was checked against the
+// old prefix. After the provider assigns a new one, draining the queue
+// must not deliver it.
+#[tokio::test]
+async fn a_new_prefix_cancels_a_delivery_waiting_for_the_device() {
+    for mode in [HttpMode::H3, HttpMode::H2] {
+        let mut h = Harness::with_queue(mode, 1).await;
+        h.wait(State::Up).await;
+        fill_the_queue(&h).await;
+        let moved: ipnet::Ipv6Net = PREFIX_2.parse().unwrap();
+        h.provider.assign(Some(moved));
+        let n = h.wait(State::Up).await.network.unwrap();
+        assert_eq!(n.prefix, moved);
+        assert_eq!(h.recv().await.len(), 100);
+        assert!(
+            h.quiet_for(Duration::from_millis(300)).await,
+            "{mode:?}: the packet for the old prefix was delivered"
+        );
+        assert_eq!(h.client.stats().dropped, 1);
+        // Packets for the new address go through.
+        assert!(
+            h.provider
+                .inject(wire::ipv6_packet(DST, n.address, 102, 64))
+        );
+        assert_eq!(h.recv().await.len(), 102);
+        h.stop().await;
+    }
 }
 
 #[tokio::test]

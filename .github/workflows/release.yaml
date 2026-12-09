@@ -2,7 +2,8 @@ name: Release
 
 # Attaches the C library to a draft release, so C, Python and Node.js
 # users don't need a Rust toolchain. Each archive holds the shared and
-# static libraries, the header, LICENSE and NOTICE. The release also gets
+# static libraries, the system libraries the static one needs, the header,
+# LICENSE and NOTICE. The release also gets
 # the archives' SHA-256 checksums and a build provenance attestation for
 # each archive (check one with `gh attestation verify <archive> --repo
 # <owner>/<repo>`).
@@ -88,7 +89,7 @@ jobs:
       - name: Read the pinned tool versions
         id: tools
         run: echo "list=$(task tools:list SET=notice)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: ${{ steps.tools.outputs.list }}
       - name: Verify NOTICE
@@ -173,8 +174,8 @@ jobs:
           fi
           rustup toolchain install --no-self-update
           rustup target add "$TARGET"
-      # rustc reports the system libraries the static library needs; the
-      # archive test below links with exactly those.
+      # rustc reports the system libraries the static library needs. The
+      # archive carries the list, and the archive test links with it.
       - name: Build
         env:
           CARGO_TERM_COLOR: never
@@ -208,6 +209,9 @@ jobs:
               ln -s "$soname" "dist/$NAME/lib/libdatum_connect.so"
             fi
           fi
+          # One line of linker arguments, the same string a pkg-config
+          # Libs.private field carries.
+          cp static-libs.txt "dist/$NAME/lib/datum_connect-static-libs.txt"
           cp datum-connect-ffi/include/datum_connect.h "dist/$NAME/include/"
           cp LICENSE NOTICE "dist/$NAME/"
           cd dist
@@ -230,6 +234,8 @@ jobs:
           fi
       # Unpacks the archive and builds a C program against it with CMake,
       # linked once with the shared library and once with the static one.
+      # Every SDK input comes from the unpacked archive, including the
+      # system libraries the static library needs.
       - name: Test the archived C library
         run: |
           mkdir unpacked
@@ -244,7 +250,6 @@ jobs:
           fi
           cmake -S datum-connect-ffi/tests/archive -B consumer \
             -DSDK_ROOT="$PWD/unpacked/$NAME" \
-            -DSTATIC_LIBS_FILE="$PWD/static-libs.txt" \
             "$@"
           cmake --build consumer --config Release
           export PATH="$PWD/unpacked/$NAME/lib:$PATH"

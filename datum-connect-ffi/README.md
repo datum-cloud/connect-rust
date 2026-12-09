@@ -4,7 +4,7 @@
 
 ## Release archives
 
-Each release attaches an archive per platform with the shared and static libraries, the header, LICENSE and NOTICE:
+Each release attaches an archive per platform with the shared and static libraries, the system libraries the static library needs, the header, LICENSE and NOTICE:
 
 | Archive         | Platforms                     | Needs                                                                                          |
 | --------------- | ----------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -13,7 +13,19 @@ Each release attaches an archive per platform with the shared and static librari
 | macOS           | arm64, x86_64                 |                                                                                                |
 | Windows         | x86_64, arm64                 |                                                                                                |
 
-The Linux archives hold the shared library under its SONAME, `lib/libdatum_connect.so.2`, with `lib/libdatum_connect.so` as a link to it. A release also carries `libdatum_connect-<tag>-SHA256SUMS` and a build provenance attestation for each archive:
+The Linux archives hold the shared library under its SONAME, `lib/libdatum_connect.so.2`, with `lib/libdatum_connect.so` as a link to it.
+
+To link the static library (`lib/libdatum_connect.a`, or `lib/datum_connect.lib` on Windows), also link the system libraries in `lib/datum_connect-static-libs.txt`. The file holds one line of linker arguments for the archive's target, as rustc reports them: `-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc` for x86_64 glibc Linux, for example, and `.lib` names and linker options such as `/defaultlib:msvcrt` on Windows. It is the string a pkg-config `Libs.private` field would carry. On Linux and macOS:
+
+```sh
+cc app.c -Iinclude lib/libdatum_connect.a $(cat lib/datum_connect-static-libs.txt)
+```
+
+On Windows, pass the file's arguments to the MSVC linker (`link.exe`) after `datum_connect.lib`.
+
+[`tests/archive`](tests/archive) builds a C program this way with CMake.
+
+A release also carries `libdatum_connect-<tag>-SHA256SUMS` and a build provenance attestation for each archive:
 
 ```sh
 gh attestation verify <archive> --repo datum-cloud/connect-rust

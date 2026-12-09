@@ -409,7 +409,9 @@ impl Client {
 
     /// Tells the client that the host's network changed, such as Wi-Fi to
     /// cellular. A running client ends its tunnel, or its backoff wait,
-    /// and reconnects at once. It never blocks, and does nothing while the
+    /// and reconnects at once. During a credential fetch, the attempt that
+    /// follows starts with the backoff reset and no HTTP/3 skip, as after
+    /// any other change. It never blocks, and does nothing while the
     /// client is not running. Changes reported before the client acts count
     /// as one.
     pub fn network_changed(&self) {
@@ -532,8 +534,15 @@ impl Client {
                 },
             };
 
-            // A change reported while no tunnel ran predates this attempt.
-            inner.take_changed();
+            // A change reported while no tunnel ran, such as during the
+            // credential fetch, predates this attempt and does not end it.
+            // It still makes what the old network taught stale, so act on
+            // it as a change during a backoff wait would.
+            if inner.take_changed() {
+                info!("network changed before the attempt");
+                inner.tunnel.network_changed();
+                wait = inner.backoff.initial;
+            }
             let reporter = Arc::new(Reporter::new(inner.clone()));
             let ended = tokio::select! {
                 _ = inner.changed() => Ended::NetworkChanged,
