@@ -126,7 +126,7 @@ async function cmd(c) {
 }
 const hello = await readLine();
 
-if (dc.datum_connect_contract_version() !== '0.2') fail('contract version');
+if (dc.datum_connect_contract_version() !== '0.3') fail('contract version');
 
 // Logs: count them, and look for credentials.
 const secrets = [hello.token, 'rotated-token-node', 'Bearer '];

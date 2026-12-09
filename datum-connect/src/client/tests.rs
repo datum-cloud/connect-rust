@@ -861,3 +861,160 @@ async fn tunnel_future_is_dropped_before_run_returns() {
     run.await.unwrap();
     assert!(dropped.load(Ordering::SeqCst));
 }
+
+// Connector keys: a 401 is retried until the propagation deadline, a 403
+// is final. Other sources keep the refetch-once rule (CORE-07 to CORE-10
+// above).
+
+fn key_refused(status: u16) -> Error {
+    Error::credential_refused(status, format!("{status}"))
+}
+
+fn key_client(steps: Vec<Step>, propagation: Option<Duration>) -> (Client, Arc<Fake>) {
+    let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let mut key = crate::credential::ConnectorKey::new(
+        &seed,
+        "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+        "tenant-ns/vpc",
+    )
+    .unwrap();
+    if let Some(p) = propagation {
+        key = key.with_propagation(p);
+    }
+    client_with(steps, Arc::new(key))
+}
+
+fn secs(d: &[Duration]) -> Vec<u64> {
+    d.iter().map(Duration::as_secs).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn cred_09_key_refused_with_401_retries_then_comes_up() {
+    let mut steps: Vec<Step> = (0..4).map(|_| Step::Fail(key_refused(401))).collect();
+    steps.push(Step::UpForever(H3));
+    let (c, fake) = key_client(steps, None);
+    let mut ev = c.events();
+    let run = spawn_run(&c);
+    let down = until_state(&mut ev, State::Down).await;
+    let error = down.error.unwrap();
+    assert_eq!(error.kind(), &ErrorKind::CredentialRefused);
+    assert_eq!(error.http_status(), Some(401));
+    until_state(&mut ev, State::Up).await;
+    assert_eq!(secs(&fake.starts()), vec![1, 2, 4, 8]);
+    // Each attempt signed its own token.
+    let tokens = fake.tokens.lock().unwrap().clone();
+    for (i, t) in tokens.iter().enumerate() {
+        assert!(!tokens[..i].contains(t), "token {i} repeats an earlier one");
+    }
+    c.stop();
+    run.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cred_10_key_refused_at_the_default_deadline_revokes() {
+    let steps = (0..20).map(|_| Step::Fail(key_refused(401))).collect();
+    let (c, fake) = key_client(steps, None);
+    let started = Instant::now();
+    let r = c.run(device()).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    assert_eq!(c.state(), State::Revoked);
+    // Tries about 1, 3, 7, 15, 23 and 30 s after the first 401.
+    assert_eq!(secs(&fake.starts()), vec![1, 2, 4, 8, 8, 7]);
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cred_10_key_refused_at_a_configured_deadline_revokes() {
+    let steps = (0..20).map(|_| Step::Fail(key_refused(401))).collect();
+    let (c, fake) = key_client(steps, Some(Duration::from_secs(5)));
+    let r = c.run(device()).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    assert_eq!(secs(&fake.starts()), vec![1, 2, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cred_11_key_refused_with_403_revokes_at_once() {
+    let (c, fake) = key_client(vec![Step::Fail(key_refused(403))], None);
+    let r = c.run(device()).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    assert_eq!(fake.attempts(), 1);
+
+    // A move's new session refused with 403 ends the tunnel after up.
+    let (c, fake) = key_client(
+        vec![
+            Step::Up(H3, Duration::from_secs(5), key_refused(403)),
+            Step::UpForever(H3),
+        ],
+        None,
+    );
+    let r = c.run(device()).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    assert_eq!(fake.attempts(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn key_refused_with_401_after_up_backs_off_as_any_source() {
+    let (c, fake) = key_client(
+        vec![
+            Step::Up(H3, Duration::from_secs(5), key_refused(401)),
+            Step::UpForever(H3),
+        ],
+        None,
+    );
+    let mut ev = c.events();
+    let run = spawn_run(&c);
+    until_state(&mut ev, State::Up).await;
+    until_state(&mut ev, State::Up).await;
+    assert_eq!(fake.starts(), vec![Duration::from_secs(6)]);
+    c.stop();
+    run.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cred_12_network_change_during_a_key_wait_keeps_the_deadline() {
+    let steps = (0..20).map(|_| Step::Fail(key_refused(401))).collect();
+    let (c, fake) = key_client(steps, None);
+    let started = Instant::now();
+    let run = spawn_run(&c);
+    // Tries at 0 and 1 s, then waits 2 s. Cut that wait short.
+    while fake.attempts() < 2 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    c.network_changed();
+    let r = run.await.unwrap();
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    // The change reconnected at once, and the run still ended 30 s after
+    // the first 401.
+    let ms: Vec<u128> = fake.starts().iter().map(|d| d.as_millis() / 100).collect();
+    assert_eq!(ms[0], 10);
+    assert!((5..=6).contains(&ms[1]), "{ms:?}");
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cred_13_a_tunnel_that_comes_up_resets_the_deadline() {
+    let p = Duration::from_secs(5);
+    let mut steps: Vec<Step> = vec![
+        Step::Fail(key_refused(401)),
+        Step::Up(H3, Duration::from_secs(10), transient()),
+    ];
+    steps.extend((0..20).map(|_| Step::Fail(key_refused(401))));
+    let (c, fake) = key_client(steps, Some(p));
+    let r = c.run(device()).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    // 401 at 0, up at 1 for 10 s, down, backoff 1 s, then a full 5 s
+    // window from the next 401 at 12: tries at 13, 15 and 17.
+    assert_eq!(secs(&fake.starts()), vec![1, 11, 1, 2, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_sources_keep_the_refetch_once_rule_for_401_and_403() {
+    for status in [401, 403] {
+        let (c, fake) = client(vec![Step::Fail(key_refused(status))]);
+        let r = c.run(device()).await;
+        assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+        // The static source returned the refused token: revoked at once.
+        assert_eq!(fake.attempts(), 1);
+    }
+}

@@ -187,7 +187,7 @@ fn status_name(status: i32) -> &'static CStr {
     }
 }
 
-/// The contract version this library meets, such as `"0.2"`. A static
+/// The contract version this library meets, such as `"0.3"`. A static
 /// string.
 #[unsafe(no_mangle)]
 pub extern "C" fn datum_connect_contract_version() -> *const c_char {

@@ -28,6 +28,12 @@ const EVENT_BUFFER: usize = 16;
 /// the backoff to start over.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 
+/// The wait after a Connector key's first 401. It doubles after each
+/// further 401, up to [`KEY_RETRY_MAX`].
+const KEY_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between a Connector key's retries after a 401.
+const KEY_RETRY_MAX: Duration = Duration::from_secs(8);
+
 /// Where a client is in its lifecycle. The names are the contract's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -538,6 +544,10 @@ impl Client {
         let inner = &self.inner;
         let mut wait = inner.backoff.initial;
         let mut pending: Option<BearerToken> = None;
+        // A Connector key refused with 401: the propagation deadline, and
+        // the next wait. Opened by the first 401 since the run started or a
+        // tunnel last came up, and closed when a tunnel comes up.
+        let mut key_retry: Option<(Instant, Duration)> = None;
         loop {
             inner.emit(Event::plain(State::Connecting));
 
@@ -570,6 +580,7 @@ impl Client {
             let first_up = reporter.end();
             if first_up.is_some() {
                 inner.counters.reconnects.fetch_add(1, Ordering::Relaxed);
+                key_retry = None;
             }
 
             let err = match ended {
@@ -631,6 +642,43 @@ impl Client {
                 continue;
             }
 
+            if *err.kind() == ErrorKind::CredentialRefused
+                && let Some(key) = inner.credential.connector_key()
+            {
+                // A Connector key signs a new token for every attempt, so
+                // the refetch-once rule doesn't fit it. A 401 may mean the
+                // provider doesn't know the key yet, so it is retried until
+                // the propagation deadline. A 403 means the key is
+                // authorized for another VPC, which no new token fixes.
+                match err.http_status() {
+                    Some(403) => {
+                        return Err(
+                            self.revoke(&err, "the provider refused the Connector key with 403")
+                        );
+                    }
+                    Some(401) if first_up.is_none() => {
+                        let now = Instant::now();
+                        let (deadline, next_wait) =
+                            key_retry.get_or_insert((now + key.propagation(), KEY_RETRY_FIRST));
+                        if now >= *deadline {
+                            return Err(self.revoke(
+                                &err,
+                                "the Connector key was still refused at its propagation deadline",
+                            ));
+                        }
+                        // No wait ends after the deadline, so the last try
+                        // is at the deadline.
+                        let pause = (*next_wait).min(*deadline - now);
+                        *next_wait = (*next_wait * 2).min(KEY_RETRY_MAX);
+                        warn!(error = %err, retry_in = ?pause, "Connector key refused; retrying until its propagation deadline");
+                        inner.emit(Event::failed(State::Down, err));
+                        self.pause(pause, &mut wait).await;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
             if *err.kind() == ErrorKind::CredentialRefused && first_up.is_none() {
                 if refetched {
                     return Err(self.revoke(&err, "a fresh credential was refused too"));
@@ -682,16 +730,23 @@ impl Client {
     /// Waits out the backoff and doubles it. A network change cuts the wait
     /// short and resets it.
     async fn wait(&self, wait: &mut Duration) {
+        if !self.pause(*wait, wait).await {
+            *wait = (*wait * 2).min(self.inner.backoff.max);
+        }
+    }
+
+    /// Waits for `d`. A network change cuts the wait short and resets the
+    /// backoff `wait`; it returns whether one did.
+    async fn pause(&self, d: Duration, wait: &mut Duration) -> bool {
         let inner = &self.inner;
         tokio::select! {
             _ = inner.changed() => {
                 info!("network changed; retrying now");
                 inner.tunnel.network_changed();
                 *wait = inner.backoff.initial;
+                true
             }
-            _ = tokio::time::sleep(*wait) => {
-                *wait = (*wait * 2).min(inner.backoff.max);
-            }
+            _ = tokio::time::sleep(d) => false,
         }
     }
 }

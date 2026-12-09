@@ -364,7 +364,7 @@ int main(int argc, char **argv) {
   watchdog(120);
   /* Before anything starts the library. */
   test_init();
-  if (strcmp(datum_connect_contract_version(), "0.2") != 0) fail("contract version %s", datum_connect_contract_version());
+  if (strcmp(datum_connect_contract_version(), "0.3") != 0) fail("contract version %s", datum_connect_contract_version());
   if (datum_connect_abi_version() != DATUM_CONNECT_ABI_VERSION) fail("ABI version");
   test_arguments();
   test_stop_right_after_start();

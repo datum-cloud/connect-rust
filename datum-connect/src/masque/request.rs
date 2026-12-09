@@ -107,18 +107,24 @@ pub(crate) fn refusal(status: StatusCode, headers: &HeaderMap, transport: Transp
         try_other_transport: try_other,
     };
     match code {
-        401 => refused(
-            ErrorKind::CredentialRefused,
-            format!("masque: provider refused the credential over {transport}: 401, expired"),
-            false,
-        ),
-        403 => refused(
-            ErrorKind::CredentialRefused,
-            format!(
-                "masque: provider refused the credential over {transport}: 403, rotated, disabled or retired, or the VPC doesn't match"
+        401 => Refusal {
+            error: Error::credential_refused(
+                401,
+                format!(
+                    "masque: provider refused the credential over {transport}: 401, not accepted: unknown, malformed, expired, or a key not known yet"
+                ),
             ),
-            false,
-        ),
+            try_other_transport: false,
+        },
+        403 => Refusal {
+            error: Error::credential_refused(
+                403,
+                format!(
+                    "masque: provider refused the credential over {transport}: 403, rotated, disabled or retired, or the VPC doesn't match"
+                ),
+            ),
+            try_other_transport: false,
+        },
         400 if headers.contains_key(CONTRACT_VERSIONS_HEADER) => {
             let supported = supported_versions(headers);
             refused(
@@ -183,6 +189,7 @@ mod tests {
             for code in [401, 403] {
                 let r = status(code, None, t);
                 assert_eq!(r.error.kind(), &ErrorKind::CredentialRefused);
+                assert_eq!(r.error.http_status(), Some(code));
                 assert!(!r.try_other_transport);
             }
             let r = status(400, Some("0.2, 1.0"), t);

@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Connector-key credential source, against a provider that checks its
-//! tokens as Galactic's MASQUE authority does.
+//! Contract scenarios CRED-07 to CRED-13: the Connector-key credential
+//! source and its refusal rules, against a provider that checks its tokens
+//! as Galactic's MASQUE authority does. CRED-14 is in `redaction.rs`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -11,12 +12,13 @@ mod common;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use datum_connect::credential::ConnectorKey;
 use datum_connect::masque::HttpMode;
-use datum_connect::{Client, Config, ErrorKind, State};
+use datum_connect::{Client, Config, Error, ErrorKind, State};
+use datum_connect_conformance::{AuthorizedKey, H3Mode};
 
 // Galactic's interoperability vector, from
 // internal/edge/masque/authority/keytoken_test.go in
@@ -32,7 +34,7 @@ const VECTOR_TOKEN: &str = concat!(
 );
 
 #[test]
-fn connector_key_signs_galactics_test_vector() {
+fn cred_07_signs_galactics_test_vector() {
     let key = ConnectorKey::new(&KEY_SEED, KEY_ID, VECTOR_VPC).unwrap();
     let nonce: [u8; 16] = std::array::from_fn(|i| i as u8);
     let token = key.sign_at(VECTOR_AUD, VECTOR_IAT, &nonce).unwrap();
@@ -40,7 +42,7 @@ fn connector_key_signs_galactics_test_vector() {
 }
 
 #[tokio::test]
-async fn connector_key_signs_a_fresh_token_for_every_attempt() {
+async fn cred_07_signs_a_fresh_token_for_every_attempt() {
     let p = key_provider().await;
     // The endpoint is 127.0.0.1, so `aud` can only come from the authority.
     let cfg = masque_config(&p, HttpMode::Auto);
@@ -72,7 +74,7 @@ async fn connector_key_signs_a_fresh_token_for_every_attempt() {
 }
 
 #[tokio::test]
-async fn connector_key_bad_inputs_are_invalid_config() {
+async fn cred_08_bad_inputs_are_invalid_config() {
     let p = provider().await;
     let vpc = p.vpc();
     let bad_sources = [
@@ -108,4 +110,158 @@ async fn connector_key_bad_inputs_are_invalid_config() {
         );
     }
     assert!(client(masque_config(&p, HttpMode::Auto), key_source(&p)).is_ok());
+}
+
+/// Waits up to `limit` for the run to end, for scenarios longer than
+/// [`WAIT`].
+async fn result_within(h: &mut Harness, limit: Duration) -> Result<(), Error> {
+    let run = h.run.take().expect("running");
+    tokio::time::timeout(limit, run)
+        .await
+        .expect("run did not end")
+        .expect("run panicked")
+}
+
+/// When the provider saw each request, from the first.
+fn arrivals(h: &Harness) -> Vec<Duration> {
+    let requests = h.provider.requests();
+    let first = requests[0].at;
+    requests.iter().map(|r| r.at - first).collect()
+}
+
+/// Whether `got` is within 400 ms after `want` seconds.
+fn about(got: Duration, want: f64) -> bool {
+    let want = Duration::from_secs_f64(want);
+    got >= want && got < want + Duration::from_millis(400)
+}
+
+#[tokio::test]
+async fn cred_09_refused_with_401_retries_then_comes_up() {
+    let p = key_provider().await;
+    // Not synced for 5 s: tries at 0, 1 and 3 s are refused, 7 s admitted.
+    p.key_unknown_until(Some(Instant::now() + Duration::from_secs(5)));
+    let cfg = masque_config(&p, HttpMode::H2);
+    let source = Arc::new(key_source(&p));
+    let mut h = Harness::with(p, cfg, source);
+    let down = h.wait(State::Down).await.error.unwrap();
+    assert_eq!(down.kind(), &ErrorKind::CredentialRefused);
+    assert_eq!(down.http_status(), Some(401));
+    h.wait(State::Up).await;
+    let statuses: Vec<u16> = h.provider.requests().iter().map(|r| r.status).collect();
+    assert_eq!(statuses, [401, 401, 401, 200]);
+    let at = arrivals(&h);
+    for (got, want) in at.iter().zip([0.0, 1.0, 3.0, 7.0]) {
+        assert!(about(*got, want), "{at:?}");
+    }
+    h.stop().await;
+}
+
+/// A key the provider never knows, refused until `propagation` passes.
+async fn refused_until_the_deadline(propagation: Option<Duration>, tries: &[f64]) {
+    let p = provider().await;
+    let cfg = masque_config(&p, HttpMode::H2);
+    let mut source = key_source(&p);
+    if let Some(d) = propagation {
+        source = source.with_propagation(d);
+    }
+    let mut h = Harness::with(p, cfg, Arc::new(source));
+    let r = result_within(&mut h, Duration::from_secs(45)).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    assert_eq!(h.client.state(), State::Revoked);
+    let at = arrivals(&h);
+    assert_eq!(at.len(), tries.len(), "{at:?}");
+    for (got, want) in at.iter().zip(tries) {
+        assert!(about(*got, *want), "{at:?}");
+    }
+    assert!(h.provider.requests().iter().all(|r| r.status == 401));
+}
+
+#[tokio::test]
+async fn cred_10_refused_at_the_default_deadline_revokes() {
+    refused_until_the_deadline(None, &[0.0, 1.0, 3.0, 7.0, 15.0, 23.0, 30.0]).await;
+}
+
+#[tokio::test]
+async fn cred_10_refused_at_a_configured_deadline_revokes() {
+    refused_until_the_deadline(Some(Duration::from_secs(5)), &[0.0, 1.0, 3.0, 5.0]).await;
+}
+
+#[tokio::test]
+async fn cred_11_refused_with_403_revokes_at_once() {
+    let p = provider().await;
+    // The key is authorized, but for another VPC.
+    p.authorize_key(Some(AuthorizedKey {
+        public_key: KEY_ID.to_owned(),
+        vpc: "other-ns/other-vpc".to_owned(),
+    }));
+    let cfg = masque_config(&p, HttpMode::H2);
+    let source = Arc::new(key_source(&p));
+    let mut h = Harness::with(p, cfg, source);
+    let revoked = h.wait(State::Revoked).await.error.unwrap();
+    assert_eq!(revoked.kind(), &ErrorKind::Revoked);
+    assert_eq!(h.result().await.unwrap_err().kind(), &ErrorKind::Revoked);
+    let statuses: Vec<u16> = h.provider.requests().iter().map(|r| r.status).collect();
+    assert_eq!(statuses, [403]);
+}
+
+#[tokio::test]
+async fn cred_11_refused_with_403_on_a_move_revokes() {
+    let p = key_provider().await;
+    p.set_h3(H3Mode::Refuse(503));
+    let cfg = masque_config(&p, HttpMode::Auto);
+    let source = Arc::new(key_source(&p));
+    let mut h = Harness::with(p, cfg, source);
+    h.wait(State::Fallback).await;
+    // The move back to HTTP/3 is refused with 403.
+    h.provider.set_h3(H3Mode::Refuse(403));
+    h.wait(State::Revoked).await;
+    assert_eq!(h.result().await.unwrap_err().kind(), &ErrorKind::Revoked);
+    let last = h.provider.requests().last().unwrap().clone();
+    assert_eq!(last.status, 403);
+}
+
+#[tokio::test]
+async fn cred_12_network_change_during_a_wait_keeps_the_deadline() {
+    let p = provider().await;
+    let cfg = masque_config(&p, HttpMode::H2);
+    let source = Arc::new(key_source(&p).with_propagation(Duration::from_secs(6)));
+    let mut h = Harness::with(p, cfg, source);
+    // The second 401, at 1 s, starts a 2 s wait. Cut it short at 1.5 s.
+    let log = h.provider.request_log();
+    until("two refusals", || log.requests().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    h.client.network_changed();
+    let r = result_within(&mut h, Duration::from_secs(20)).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    let at = arrivals(&h);
+    // At once after the change, and the last try still at 6 s.
+    assert!(about(at[2], 1.5), "{at:?}");
+    assert!(about(*at.last().unwrap(), 6.0), "{at:?}");
+}
+
+#[tokio::test]
+async fn cred_13_a_tunnel_that_comes_up_resets_the_deadline() {
+    let p = key_provider().await;
+    // Refused at 0 and 1 s; admitted at 3 s, the deadline.
+    p.key_unknown_until(Some(Instant::now() + Duration::from_secs(2)));
+    let cfg = masque_config(&p, HttpMode::H2);
+    let source = Arc::new(key_source(&p).with_propagation(Duration::from_secs(3)));
+    let mut h = Harness::with(p, cfg, source);
+    h.wait(State::Up).await;
+    let up = h.provider.requests().len();
+    // Then the key goes away, and the session ends.
+    h.provider.authorize_key(None);
+    h.provider.end_session();
+    let r = result_within(&mut h, Duration::from_secs(20)).await;
+    assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
+    let requests = h.provider.requests();
+    let later: Vec<Duration> = requests[up..]
+        .iter()
+        .map(|r| r.at - requests[up].at)
+        .collect();
+    // A full 3 s window again, from the first 401 after up.
+    assert_eq!(later.len(), 3, "{later:?}");
+    for (got, want) in later.iter().zip([0.0, 1.0, 3.0]) {
+        assert!(about(*got, want), "{later:?}");
+    }
 }

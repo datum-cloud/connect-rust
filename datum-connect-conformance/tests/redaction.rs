@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! The contract's logging rule: no credential, grant or authorization header
-//! in any log, at any level. Runs sessions over both transports, refusals
-//! and a move back, plus a failing credential source and a Connector key,
-//! with every crate
-//! logging at TRACE.
+//! The contract's logging rule, and CRED-14: no credential, grant,
+//! Connector-key seed, signed token or authorization header in any log, at
+//! any level. Runs sessions over both transports, refusals and a move
+//! back, plus a failing credential source and a Connector key, with every
+//! crate logging at TRACE.
 
 #![allow(clippy::unwrap_used)]
 
@@ -39,7 +39,7 @@ impl Write for Capture {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_credentials_in_trace_logs() {
+async fn cred_14_no_credentials_or_key_secrets_in_trace_logs() {
     let capture = Capture::default();
     let writer = capture.clone();
     tracing_subscriber::fmt()

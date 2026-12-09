@@ -361,7 +361,7 @@ datum_connect_status datum_connect_last_error_message(char *buf, size_t len, siz
 // string.
 const char *datum_connect_status_name(int32_t status);
 
-// The contract version this library meets, such as `"0.2"`. A static
+// The contract version this library meets, such as `"0.3"`. A static
 // string.
 const char *datum_connect_contract_version(void);
 
@@ -682,8 +682,10 @@ datum_connect_status datum_connect_event_state(const struct datum_connect_event 
 // static string; NULL for a NULL event.
 const char *datum_connect_event_state_name(const struct datum_connect_event *event);
 
-// Why the client went down or stopped: the error's status, and for
-// `DATUM_CONNECT_ERR_PROVIDER_STATUS` the HTTP status (0 otherwise). Either
+// Why the client went down or stopped: the error's status, and the HTTP
+// status for `DATUM_CONNECT_ERR_PROVIDER_STATUS` and for a
+// `DATUM_CONNECT_ERR_CREDENTIAL_REFUSED` the provider answered with 401 or
+// 403 (0 otherwise). Either
 // out-parameter may be NULL. `DATUM_CONNECT_ERR_NOT_FOUND` when the event
 // has no error.
 datum_connect_status datum_connect_event_error(const struct datum_connect_event *event,

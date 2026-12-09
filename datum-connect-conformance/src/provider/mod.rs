@@ -149,8 +149,8 @@ struct Current {
     id: u64,
     ctl: mpsc::UnboundedSender<Ctl>,
     client_id: Option<String>,
-    /// Whether the session's request carried contract version 0.2, the
-    /// first to have `SESSION_END`.
+    /// Whether the session's request carried contract version 0.2 or
+    /// later. 0.2 is the first to have `SESSION_END`.
     session_end: bool,
 }
 
@@ -162,6 +162,9 @@ struct State {
     refusal: Option<(u16, Vec<(String, String)>)>,
     /// The Connector key whose tokens it accepts, if any.
     key: Option<AuthorizedKey>,
+    /// Until when it answers the key's good tokens with 401, as Galactic's
+    /// authority does for a key it hasn't synced yet.
+    key_unknown_until: Option<std::time::Instant>,
     stall_h2_reads: bool,
     admitted: Vec<Transport>,
     requests: Vec<RequestRecord>,
@@ -285,7 +288,7 @@ impl Shared {
             id,
             ctl: tx,
             client_id,
-            session_end: header("galactic-contract-version").is_some_and(|v| v == "0.2"),
+            session_end: header("galactic-contract-version").is_some_and(|v| v != "0.1"),
         });
         s.admitted.push(transport);
         Ok((id, rx))
@@ -343,7 +346,14 @@ impl Shared {
                 .authority
                 .rsplit_once(':')
                 .map_or(self.authority.as_str(), |(h, _)| h);
+            let not_yet = s
+                .key_unknown_until
+                .is_some_and(|t| std::time::Instant::now() < t);
             return match keytoken::check(token, s.key.as_ref(), vpc.unwrap_or_default(), host) {
+                Ok(claims) if not_yet => {
+                    *key_claims = Some(claims);
+                    Err(response(401, &[]))
+                }
                 Ok(claims) => {
                     *key_claims = Some(claims);
                     Ok(())
@@ -469,6 +479,7 @@ impl TestProvider {
                 h3_delay: std::time::Duration::ZERO,
                 refusal: None,
                 key: None,
+                key_unknown_until: None,
                 stall_h2_reads: false,
                 admitted: Vec::new(),
                 requests: Vec::new(),
@@ -539,6 +550,12 @@ impl TestProvider {
     /// token. `None` accepts none. Open sessions stay.
     pub fn authorize_key(&self, key: Option<AuthorizedKey>) {
         self.shared.state().key = key;
+    }
+
+    /// Answers the authorized key's good tokens with 401 until `until`, as
+    /// for a key the authority hasn't synced yet. `None` stops.
+    pub fn key_unknown_until(&self, until: Option<std::time::Instant>) {
+        self.shared.state().key_unknown_until = until;
     }
 
     /// Changes how HTTP/3 is answered.
