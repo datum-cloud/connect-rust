@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::credential::{BearerToken, BoxFuture, CredentialSource};
+use crate::credential::{BearerToken, BoxFuture, ConnectorKey, CredentialSource, Target};
 use crate::device::{Device, DeviceClaim, DeviceLink};
 use crate::error::{Error, ErrorKind};
 use crate::masque;
@@ -252,6 +252,8 @@ struct Counters {
 struct Inner {
     tunnel: Box<dyn Tunnel>,
     credential: Arc<dyn CredentialSource>,
+    /// The authority's host and the VPC, passed to the credential source.
+    target: Target,
     backoff: Backoff,
     stable_after: Mutex<Duration>,
 
@@ -326,17 +328,33 @@ impl Client {
     /// malformed. The client starts in [`State::Down`].
     pub fn new(config: Config) -> Result<Client, Error> {
         validate_backoff(&config.backoff)?;
+        let target = config.masque.target()?;
+        if let Some(key) = config.credential.connector_key() {
+            check_connector_key(key, &target)?;
+        }
         let tunnel = masque::Tunnel::new(config.masque)?;
-        Ok(Self::with_tunnel(
+        Ok(Self::with_parts(
             Box::new(tunnel),
             config.credential,
+            target,
             config.backoff,
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_tunnel(
         tunnel: Box<dyn Tunnel>,
         credential: Arc<dyn CredentialSource>,
+        backoff: Backoff,
+    ) -> Client {
+        let target = Target::new("masque.example.net", "tenant-ns/vpc");
+        Self::with_parts(tunnel, credential, target, backoff)
+    }
+
+    fn with_parts(
+        tunnel: Box<dyn Tunnel>,
+        credential: Arc<dyn CredentialSource>,
+        target: Target,
         backoff: Backoff,
     ) -> Client {
         let (events, _) = broadcast::channel(EVENT_BUFFER);
@@ -344,6 +362,7 @@ impl Client {
             inner: Arc::new(Inner {
                 tunnel,
                 credential,
+                target,
                 backoff,
                 stable_after: Mutex::new(STABLE_AFTER),
                 snapshot: Mutex::new(Snapshot {
@@ -525,7 +544,7 @@ impl Client {
             let refetched = pending.is_some();
             let token = match pending.take() {
                 Some(t) => t,
-                None => match inner.credential.credential().await {
+                None => match inner.credential.credential_for(&inner.target).await {
                     Ok(t) => t,
                     Err(_) => {
                         self.down(source_failure(), &mut wait).await;
@@ -588,7 +607,7 @@ impl Client {
                 {
                     wait = inner.backoff.initial;
                 }
-                let next = match inner.credential.credential().await {
+                let next = match inner.credential.credential_for(&inner.target).await {
                     Ok(t) => t,
                     Err(_) => {
                         self.down(source_failure(), &mut wait).await;
@@ -616,7 +635,7 @@ impl Client {
                 if refetched {
                     return Err(self.revoke(&err, "a fresh credential was refused too"));
                 }
-                let next = match inner.credential.credential().await {
+                let next = match inner.credential.credential_for(&inner.target).await {
                     Ok(t) => t,
                     Err(_) => {
                         self.down(source_failure(), &mut wait).await;
@@ -686,6 +705,31 @@ fn validate_backoff(b: &Backoff) -> Result<(), Error> {
     if b.max < b.initial {
         return Err(Error::invalid_config(
             "backoff: max must be at least initial",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a Connector-key source against the client's configuration: its
+/// tokens name the configured VPC and a host name, never an IP address, as
+/// their audience.
+fn check_connector_key(key: &ConnectorKey, target: &Target) -> Result<(), Error> {
+    if key.vpc() != target.vpc() {
+        return Err(Error::invalid_config(format!(
+            "connector key: the key's VPC {:?} is not the client's VPC {:?}",
+            key.vpc(),
+            target.vpc()
+        )));
+    }
+    if target.host().parse::<std::net::IpAddr>().is_ok() {
+        return Err(Error::invalid_config(format!(
+            "connector key: the authority's host {:?} is an IP address; a key token needs a host name",
+            target.host()
+        )));
+    }
+    if key.propagation().is_zero() {
+        return Err(Error::invalid_config(
+            "connector key: the propagation deadline must be more than zero",
         ));
     }
     Ok(())

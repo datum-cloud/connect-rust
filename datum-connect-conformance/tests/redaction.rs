@@ -4,7 +4,8 @@
 
 //! The contract's logging rule: no credential, grant or authorization header
 //! in any log, at any level. Runs sessions over both transports, refusals
-//! and a move back, plus a failing credential source, with every crate
+//! and a move back, plus a failing credential source and a Connector key,
+//! with every crate
 //! logging at TRACE.
 
 #![allow(clippy::unwrap_used)]
@@ -14,6 +15,7 @@ mod common;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use datum_connect::credential::{BearerToken, Callback, Static};
@@ -92,6 +94,22 @@ async fn no_credentials_in_trace_logs() {
     assert_eq!(error.to_string(), "credential source failed");
     h.stop().await;
 
+    // A Connector key: accepted, then refused for a key the provider
+    // doesn't know.
+    let p = key_provider().await;
+    let cfg = masque_config(&p, HttpMode::Auto);
+    let source = Arc::new(key_source(&p));
+    let mut h = Harness::with(p, cfg, source);
+    h.wait(State::Up).await;
+    h.stop().await;
+    let p = provider().await;
+    let cfg = masque_config(&p, HttpMode::Auto);
+    let source = Arc::new(key_source(&p).with_propagation(Duration::from_secs(1)));
+    let mut h = Harness::with(p, cfg, source);
+    h.wait(State::Revoked).await;
+    let _ = h.result().await;
+    let seed_hex: String = KEY_SEED.iter().map(|b| format!("{b:02x}")).collect();
+
     let out = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
     assert!(
         out.len() > 1000,
@@ -99,7 +117,14 @@ async fn no_credentials_in_trace_logs() {
         out.len()
     );
     assert!(out.contains("credential source failed"));
-    for secret in [token, wrong, SOURCE_ERROR_DETAIL, "Bearer "] {
+    for secret in [
+        token,
+        wrong,
+        SOURCE_ERROR_DETAIL,
+        "Bearer ",
+        "dck1.",
+        &seed_hex,
+    ] {
         assert!(!out.contains(secret), "logs contain {secret:?}");
     }
 }

@@ -214,8 +214,13 @@ pub struct BearerToken(/* Zeroizing<String> */);   // Debug and Display print "[
 
 pub trait CredentialSource: Send + Sync {
     fn credential(&self) -> BoxFuture<'_, Result<BearerToken, Error>>;
+    // Defaults: credential(), and None.
+    fn credential_for<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BearerToken, Error>>;
+    fn connector_key(&self) -> Option<&ConnectorKey>;
 }
 ```
+
+The client asks for every credential through `credential_for`, with a `Target` holding the authority's host (lowercase, without a port) and the VPC from its configuration. Every source but the Connector key ignores it.
 
 The sources the contract requires:
 
@@ -227,10 +232,30 @@ The sources the contract requires:
 | Callback    | `credential::Callback::new(\|\| async { ... })`                    |
 | Grant       | `credential::GrantSource::file(path)` and `GrantSource::env(name)` |
 
+The SDK also has a Connector-key source, `credential::ConnectorKey::new(seed, key_id, vpc)`, which contract version 0.3 adds (see [Connector keys](#connector-keys)). Until the client follows 0.3's refusal rules for it, the SDK still claims version 0.2.
+
 - `credential::read_grant(text) -> Result<Grant, Error>` parses a grant into `Grant { credential, vpc: Option<String> }`, and `GrantSource::grant()` reads and parses its file or variable, which exposes the grant's VPC to the application (CRED-06). Text that doesn't start with `{` is a bare credential.
 - An empty token is an error from every source (CRED-03). `BearerToken::new` rejects it, and a token with control characters, so no source can return one.
 - A source that fails is a transient failure, whatever error kind it returns: the client reports `down` and retries with backoff.
 - Tokens compare by value in constant time (CRED-01). The client compares the refetched token with the refused one to choose between "try at once" and "revoked".
+
+### Connector keys
+
+A Connector key is an Ed25519 key pair that the platform authorizes for one VPC. Instead of fetching a token someone else issued, the client signs a short-lived token with the private key for every attempt, in the `dck1` format of Galactic's MASQUE authority ([Authorized keys](https://github.com/datum-cloud/galactic/blob/809909c3e84e7486467d13b90c5f3ad22061aad2/docs/edge/masque-authority.md#authorized-keys)).
+
+```rust
+pub const DEFAULT_PROPAGATION: Duration = Duration::from_secs(30);
+
+impl ConnectorKey {
+    pub fn new(seed: &[u8], key_id: &str, vpc: impl Into<String>) -> Result<ConnectorKey, Error>;
+    pub fn with_propagation(self, propagation: Duration) -> ConnectorKey;
+}
+```
+
+- **Inputs.** `seed` is the key's 32-byte Ed25519 seed (RFC 8032), `key_id` the lowercase hex of its public key, and `vpc` the VPC the key is authorized for. `new` fails with `InvalidConfig` for a seed that is not 32 bytes or a key ID that is not the seed's public key. `Client::new` fails with `InvalidConfig` when the source's VPC is not the configured one, when the authority's host is an IP address, or when the propagation deadline is zero.
+- **Tokens.** Each attempt signs a new token: `key` is the key ID, `vpc` the source's VPC, `aud` the host of the configured authority (never the endpoint or the server name), `iat` the current time, `exp` 300 seconds later, and `nonce` 16 bytes from the OS's random generator, in unpadded base64url. The payload's members are written in the order `key`, `vpc`, `aud`, `iat`, `exp`, `nonce`, with no whitespace, so a token signed with Galactic's test-vector inputs matches its test vector byte for byte; a unit test and a conformance test check this. Signing uses `ring`, the crate that is already the TLS provider.
+- **Secrets.** The seed is held in a `Zeroizing` buffer and wiped when the source is dropped. `Debug` prints the key ID and the VPC only. A token is a `BearerToken`, so it is redacted like any other, and the redaction test runs a Connector key too.
+- **Propagation.** `with_propagation` sets how long a 401 is retried before the key counts as revoked, 30 seconds by default.
 
 ### Devices
 
@@ -455,7 +480,7 @@ datum_connect_config_set_vpc(cfg, "tenant-ns/vpc", 13);
 datum_connect_config_set_root_ca_pem(cfg, pem, pem_len);   // optional
 
 datum_connect_credential_source *cred;
-datum_connect_credential_grant_file(path, path_len, &cred);  // or _static, _file, _env, _grant_env, _callback
+datum_connect_credential_grant_file(path, path_len, &cred);  // or _static, _file, _env, _grant_env, _callback, _connector_key
 
 datum_connect_client *client;
 datum_connect_client_new(cfg, cred, &client);              // DATUM_CONNECT_ERR_INVALID_CONFIG on bad config
@@ -499,6 +524,8 @@ datum_connect_status datum_connect_credential_request_fail(datum_connect_credent
 ```
 
 The library calls the function when it needs a credential, on a library thread. The application answers exactly once, from any thread, then or later. JavaScript and Python async code can therefore fetch a token without blocking the library. Answering frees the request. A request the client no longer needs (it stopped) can still be answered: the answer is then a no-op that only frees it. An application must answer every request, or it leaks. A reply with an empty or malformed token answers the request with an error and returns `DATUM_CONNECT_ERR_INVALID_ARGUMENT`.
+
+`datum_connect_credential_connector_key(seed, seed_len, key_id, key_id_len, vpc, vpc_len, propagation_ms, &source)` makes a Connector-key source. The library copies the seed. `DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS` is the default propagation, 30000. A bad seed or key ID gives `DATUM_CONNECT_ERR_INVALID_CONFIG` at once; a VPC that is not the configuration's, an IP-address authority or a propagation of 0 gives it from `datum_connect_client_new`.
 
 `datum_connect_grant_file_vpc(path, len, buf, buf_len, &needed)` reads the gVPC a grant file names, so an application can configure the client from the grant alone. A grant that names none, as a bare token doesn't, gives `DATUM_CONNECT_ERR_NOT_FOUND`.
 
@@ -552,6 +579,7 @@ Language packages (`pyo3`/`maturin`, `napi-rs`) are a separate decision. They wo
 | Ability                                                       | Handle method                                                                                              |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | Accept a token and VPC, refuse others                         | `ProviderOptions { token, vpc }`; 401 without a token, 403 for a wrong token or VPC                        |
+| Accept Connector-key tokens as Galactic's authority checks them | `authorize_key(Some(AuthorizedKey { public_key, vpc }))`; 401 for a malformed, unknown, badly signed, expired or misaddressed token, 403 for a key authorized for another VPC. `RequestRecord::key_claims` has each checked token's claims |
 | Assign a prefix and advertise routes; change them mid-session | `ProviderOptions { prefix, routes }`, `assign(prefix)`, `advertise(routes)`                                |
 | Answer packets                                                | `set_handler(handler)`, an echo by default; `inject(packet)` sends one unasked                             |
 | Leave HTTP/3 unanswered or refuse it                          | `set_h3(H3Mode::Unanswered \| Refuse(status) \| Normal)`                                                   |
@@ -645,7 +673,8 @@ The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to
 | `ipnet`                                                            | IPv6 prefixes                                |                                                                                                                                        |
 | `tun-rs`                                                           | TUN and descriptor devices                   | feature `tun`                                                                                                                          |
 | `rtnetlink`, `futures-util`                                        | Linux network configuration                  | feature `netconfig`                                                                                                                    |
-| `serde`, `serde_json`                                              | grant parsing                                |                                                                                                                                        |
+| `serde`, `serde_json`                                              | grant parsing, Connector-key payloads        |                                                                                                                                        |
+| `ring`                                                             | Ed25519 for Connector-key tokens             | already in the tree as the TLS provider                                                                                                |
 | `zeroize`, `subtle`                                                | wiping credentials, constant-time comparison |                                                                                                                                        |
 | `tracing`                                                          | logging                                      |                                                                                                                                        |
 | `tokio-util`                                                       | `CancellationToken`                          |                                                                                                                                        |

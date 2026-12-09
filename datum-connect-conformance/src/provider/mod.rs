@@ -19,6 +19,7 @@
 
 mod h2;
 mod h3;
+pub mod keytoken;
 mod relay;
 pub mod wire;
 
@@ -32,6 +33,8 @@ use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use ipnet::Ipv6Net;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+
+pub use keytoken::{AuthorizedKey, KeyClaims};
 
 /// `SESSION_END` reason: another client took over the connector.
 pub const SESSION_END_REPLACED: u64 = 1;
@@ -106,6 +109,9 @@ pub struct RequestRecord {
     pub sdk_version: Option<String>,
     /// The status the provider answered.
     pub status: u16,
+    /// The claims of the Connector-key token it carried, if it carried one
+    /// whose form, signature and times were good.
+    pub key_claims: Option<KeyClaims>,
     /// When it arrived.
     pub at: std::time::Instant,
 }
@@ -154,6 +160,8 @@ struct State {
     /// How long an HTTP/3 request waits before the provider decides on it.
     h3_delay: std::time::Duration,
     refusal: Option<(u16, Vec<(String, String)>)>,
+    /// The Connector key whose tokens it accepts, if any.
+    key: Option<AuthorizedKey>,
     stall_h2_reads: bool,
     admitted: Vec<Transport>,
     requests: Vec<RequestRecord>,
@@ -237,7 +245,8 @@ impl Shared {
                 .map(str::to_owned)
         };
         let mut s = self.state();
-        let decision = self.decide(&s, transport, req, protocol_ok);
+        let mut key_claims = None;
+        let decision = self.decide(&s, transport, req, protocol_ok, &mut key_claims);
         s.requests.push(RequestRecord {
             transport,
             contract_version: header("galactic-contract-version"),
@@ -246,6 +255,7 @@ impl Shared {
             status: decision
                 .as_ref()
                 .map_or_else(|r| r.status().as_u16(), |_| 200),
+            key_claims,
             at: std::time::Instant::now(),
         });
         decision?;
@@ -287,6 +297,7 @@ impl Shared {
         transport: Transport,
         req: &Request<()>,
         protocol_ok: bool,
+        key_claims: &mut Option<KeyClaims>,
     ) -> Result<(), Response<()>> {
         if let Some((status, headers)) = &s.refusal {
             return Err(response(*status, headers));
@@ -320,13 +331,36 @@ impl Shared {
         let Some(auth) = auth else {
             return Err(response(401, &[]));
         };
-        if auth != format!("Bearer {}", s.opts.token) {
-            return Err(response(403, &[]));
-        }
         let vpc = req
             .headers()
             .get("galactic-vpc")
             .and_then(|v| v.to_str().ok());
+        if let Some(token) = auth
+            .strip_prefix("Bearer ")
+            .and_then(|t| t.strip_prefix(keytoken::PREFIX))
+        {
+            let host = self
+                .authority
+                .rsplit_once(':')
+                .map_or(self.authority.as_str(), |(h, _)| h);
+            return match keytoken::check(token, s.key.as_ref(), vpc.unwrap_or_default(), host) {
+                Ok(claims) => {
+                    *key_claims = Some(claims);
+                    Ok(())
+                }
+                Err((keytoken::Refused::OtherVpc, claims)) => {
+                    *key_claims = claims;
+                    Err(response(403, &[]))
+                }
+                Err((keytoken::Refused::Unauthenticated(why), _)) => {
+                    tracing::debug!(why, "key token refused");
+                    Err(response(401, &[]))
+                }
+            };
+        }
+        if auth != format!("Bearer {}", s.opts.token) {
+            return Err(response(403, &[]));
+        }
         if vpc != Some(s.opts.vpc.as_str()) {
             return Err(response(403, &[]));
         }
@@ -434,6 +468,7 @@ impl TestProvider {
                 h3_mode: H3Mode::Normal,
                 h3_delay: std::time::Duration::ZERO,
                 refusal: None,
+                key: None,
                 stall_h2_reads: false,
                 admitted: Vec::new(),
                 requests: Vec::new(),
@@ -498,6 +533,12 @@ impl TestProvider {
     /// Accepts only `token` from now on. Open sessions stay.
     pub fn rotate_token(&self, token: &str) {
         self.shared.state().opts.token = token.to_owned();
+    }
+
+    /// Accepts Connector-key tokens of `key` from now on, besides the
+    /// token. `None` accepts none. Open sessions stay.
+    pub fn authorize_key(&self, key: Option<AuthorizedKey>) {
+        self.shared.state().key = key;
     }
 
     /// Changes how HTTP/3 is answered.

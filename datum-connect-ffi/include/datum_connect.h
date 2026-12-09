@@ -64,6 +64,10 @@
 // library's name, `libdatum_connect.so.2`.
 #define DATUM_CONNECT_ABI_VERSION 2
 
+// The default of `propagation_ms` for
+// `datum_connect_credential_connector_key`: 30 seconds.
+#define DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS 30000
+
 // What a call returned. `DATUM_CONNECT_OK` is success; the message for any
 // other status is available from `datum_connect_last_error_message` on the
 // same thread.
@@ -562,6 +566,28 @@ datum_connect_status datum_connect_credential_grant_file(const char *path,
 datum_connect_status datum_connect_credential_grant_env(const char *name,
                                                         size_t len,
                                                         struct datum_connect_credential_source **out_source);
+
+// A Connector key: signs a new token with an Ed25519 key for every
+// attempt. `seed` is the key's 32-byte Ed25519 private key seed (RFC 8032),
+// `key_id` the lowercase hex of its public key, and `vpc` the VPC it is
+// authorized for, as `namespace/name`. `propagation_ms` is how long a 401
+// is retried before the key counts as revoked; pass
+// `DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS` for the default.
+//
+// A seed that is not 32 bytes, or a key ID that is not the seed's public
+// key, is `DATUM_CONNECT_ERR_INVALID_CONFIG`. `datum_connect_client_new`
+// also fails with `DATUM_CONNECT_ERR_INVALID_CONFIG` when `vpc` is not the
+// configuration's VPC, the authority's host is an IP address, or
+// `propagation_ms` is 0. The library copies the seed; the caller should
+// wipe its own copy.
+datum_connect_status datum_connect_credential_connector_key(const uint8_t *seed,
+                                                            size_t seed_len,
+                                                            const char *key_id,
+                                                            size_t key_id_len,
+                                                            const char *vpc,
+                                                            size_t vpc_len,
+                                                            uint64_t propagation_ms,
+                                                            struct datum_connect_credential_source **out_source);
 
 // Copies the VPC named by the grant in a file into `buf`. Returns
 // `DATUM_CONNECT_ERR_NOT_FOUND` when the grant names none, as a bare token
