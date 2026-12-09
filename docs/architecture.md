@@ -351,7 +351,7 @@ The capsule codec is written in this crate, not taken from a dependency. It is a
 The send path applies the contract's rules in order, each as a pure function on the packet bytes, tested alone and through both transports:
 
 1. Not IPv6, or the source is outside the prefix → `dropped` (MASQUE-17).
-2. The destination is outside every route → `dropped` (MASQUE-22). Routes are a sorted `Vec<Ipv6Net>`. The provider advertises a handful, so a linear scan is enough, and `MAX_ROUTES` bounds it at 1024.
+2. The destination is outside every route → `dropped` (MASQUE-22). Routes are a sorted `Vec<Ipv6Net>`. The provider advertises a handful, so a linear scan is enough, and `MAX_ROUTES` bounds it at 1024. The first drop toward a destination logs one info line naming it; later drops toward it log at debug, at most one line every 10 s across all destinations, with the count of drops left unlogged. The forward loop remembers the last 256 destinations it logged, so a flood of distinct destinations can't grow memory, and a forgotten one logs at info again.
 3. Hop limit ≤ 1 → dropped. Otherwise it is decremented in the outgoing copy (MASQUE-15).
 4. Too big for the path → an ICMPv6 Packet Too Big reporting MTU 1280, quoting as much of the packet as fits, with a correct checksum, written back to the device (MASQUE-16). Over HTTP/3, "too big" means larger than `quinn::Connection::max_datagram_size()` minus the quarter stream ID and context ID. Over HTTP/2 it means larger than 1500 bytes, the provider's limit.
 
