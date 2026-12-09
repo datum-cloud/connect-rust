@@ -820,6 +820,18 @@ fn connector_key_checks_its_inputs() {
         assert!(!last_error().is_empty());
     }
 
+    // The seed's hex in the key ID slot is refused without the error
+    // handing the seed back to the caller.
+    let seed_hex: String = KEY_SEED.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        connector_key(&KEY_SEED, &seed_hex, "ns/vpc", 30_000, &mut src),
+        DATUM_CONNECT_ERR_INVALID_CONFIG
+    );
+    assert!(src.is_null());
+    let message = last_error();
+    assert!(!message.is_empty());
+    assert!(!message.contains(&seed_hex), "{message}");
+
     // The client checks the source against its configuration: the VPC,
     // an authority that is a host name, and a positive propagation.
     let cfg = config();

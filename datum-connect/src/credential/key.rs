@@ -90,9 +90,13 @@ impl ConnectorKey {
         })?;
         let seed = Zeroizing::new(seed);
         let public = public_key_id(&seed)?;
+        // The message must not quote `key_id`: the seed's hex is also 64
+        // characters, and a caller who swaps the two would see the seed in
+        // the error, and from there in its logs. The derived public key is
+        // not secret.
         if key_id != public {
             return Err(Error::invalid_config(format!(
-                "connector key: key ID {key_id:?} is not the lowercase hex public key of the private key ({public})"
+                "connector key: the key ID is not the lowercase hex public key of the private key ({public})"
             )));
         }
         Ok(Self {
@@ -330,6 +334,21 @@ mod tests {
         let printed = format!("{key:?}");
         assert!(printed.contains(VECTOR_KEY_ID));
         assert!(!printed.contains("seed"));
+        assert!(!printed.contains(&hex(&vector_seed())));
+    }
+
+    // CRED-14: the seed's hex passed as the key ID, an easy swap since both
+    // are 64 hex characters, must not come back in the error.
+    #[test]
+    fn key_id_mismatch_never_prints_the_key_id() {
+        let seed = vector_seed();
+        let seed_hex = hex(&seed);
+        let err = ConnectorKey::new(&seed, &seed_hex, VECTOR_VPC).unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::InvalidConfig);
+        for printed in [err.to_string(), format!("{err:?}")] {
+            assert!(!printed.contains(&seed_hex), "{printed}");
+            assert!(printed.contains("key ID"), "{printed}");
+        }
     }
 
     #[tokio::test]
