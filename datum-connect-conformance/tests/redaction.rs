@@ -6,7 +6,8 @@
 //! Connector-key seed, signed token or authorization header in any log, at
 //! any level. Runs sessions over both transports, refusals and a move
 //! back, plus a failing credential source and a Connector key, with every
-//! crate logging at TRACE.
+//! crate logging at TRACE. A Connector-key setup error and the source's
+//! `Debug`, logged as an application would, are checked too.
 
 #![allow(clippy::unwrap_used)]
 
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use datum_connect::credential::{BearerToken, Callback, Static};
+use datum_connect::credential::{BearerToken, Callback, ConnectorKey, Static};
 use datum_connect::masque::HttpMode;
 use datum_connect::{Error, ErrorKind, State};
 use datum_connect_conformance::H3Mode;
@@ -110,6 +111,18 @@ async fn cred_14_no_credentials_or_key_secrets_in_trace_logs() {
     let _ = h.result().await;
     let seed_hex: String = KEY_SEED.iter().map(|b| format!("{b:02x}")).collect();
 
+    // A setup error and a source, logged as an application would. The
+    // seed's hex in the key ID slot, an easy swap since both are 64 hex
+    // characters, is refused without the error quoting it.
+    let swapped = ConnectorKey::new(&KEY_SEED, &seed_hex, "tenant/vpc").unwrap_err();
+    assert_eq!(swapped.kind(), &ErrorKind::InvalidConfig);
+    for printed in [swapped.to_string(), format!("{swapped:?}")] {
+        assert!(!printed.contains(&seed_hex), "{printed}");
+    }
+    tracing::error!(error = %swapped, detail = ?swapped, "connector key setup failed");
+    let source = ConnectorKey::new(&KEY_SEED, KEY_ID, "tenant/vpc").unwrap();
+    tracing::info!(source = ?source, "connector key source");
+
     let out = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
     assert!(
         out.len() > 1000,
@@ -117,6 +130,8 @@ async fn cred_14_no_credentials_or_key_secrets_in_trace_logs() {
         out.len()
     );
     assert!(out.contains("credential source failed"));
+    assert!(out.contains("connector key setup failed"));
+    assert!(out.contains(KEY_ID), "the source's Debug was logged");
     for secret in [
         token,
         wrong,
