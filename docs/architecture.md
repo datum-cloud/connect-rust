@@ -655,7 +655,8 @@ Each dependency is checked for maintenance and license when it is added, and pin
 
 - Licenses: Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0 and Zlib. Anything else fails the check.
 - Bans: `openssl-sys`, because the TLS provider is `aws-lc-rs`; and wildcard version requirements.
-- Sources: crates.io, and the `h3` repository for the pinned commit. Yanked crates fail the check.
+- Sources: crates.io only. A crate from any other registry or from a Git repository fails the check. `h3` and `h3-quinn` are path dependencies on the patched copies in `third_party/hyperium-h3/`.
+- Advisories: a crate with a RustSec advisory fails the check, and so does a yanked crate.
 
 `NOTICE` lists the third-party crates the C library includes, with their licenses. `cargo-about` generates it, and CI fails when it is stale.
 
