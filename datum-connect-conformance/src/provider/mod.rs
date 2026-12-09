@@ -424,7 +424,7 @@ impl TestProvider {
         let key_der = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
             .map_err(std::io::Error::other)?;
 
-        let (udp, tcp) = relay::bind_pair().await?;
+        let (udp, tcp) = relay::bind_pair()?;
         let port = udp.local_addr()?.port();
         let authority = format!("localhost:{port}");
         let (silent, _) = watch::channel(false);
