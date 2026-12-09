@@ -72,7 +72,7 @@ connect-rust/
 │   ├── src/                      extern "C" functions, handles, error mapping
 │   ├── cbindgen.toml
 │   ├── include/datum_connect.h   generated, checked in, diffed in CI
-│   └── tests/                    C, Python (ctypes) and Node.js (koffi) smoke tests; archive/, a CMake consumer of a release archive
+│   └── tests/                    C, Python (ctypes) and Node.js (koffi) smoke tests; archive/, a CMake consumer of a release archive or the installed packages
 ├── datum-connect-conformance/    test provider (library and binary) and the contract's scenarios
 │   ├── contract.md               the SDK contract at the pinned revision
 │   ├── src/contract.rs           the pin, the scenarios and the blocked list
@@ -80,6 +80,7 @@ connect-rust/
 │   ├── src/bin/testprovider.rs   the provider as a process, for the FFI smoke tests
 │   ├── src/bin/conformance-report.rs  the per-scenario report from cargo test output
 │   └── tests/                    one test per scenario ID, plus the coverage check
+├── packaging/                    nFPM configs and scripts that build and test the .deb and .rpm packages
 └── fuzz/                         cargo-fuzz targets, outside the workspace
     ├── fuzz_targets/             capsules, network, packet_filter, refusal, grant
     └── seeds/<target>/           committed seed inputs
@@ -668,9 +669,11 @@ The release workflow runs by hand for an existing tag and draft release. The tag
 - builds the musl Linux archives in an Alpine 3.23 chroot (`jirutka/setup-alpine`) on a runner of the same architecture, so the shared library links against musl and Alpine's `libgcc_s` rather than the runner's glibc. Rust's musl targets link the C runtime statically by default, which rules out a shared library, so these builds set `-C target-feature=-crt-static`. The chroot runs steps with BusyBox sh, so the build job's scripts keep to POSIX sh;
 - packs the shared and static libraries, the header, `LICENSE` and `NOTICE` per target, with the Linux shared library under its SONAME and `libdatum_connect.so` as a link to it. It adds `lib/datum_connect-static-libs.txt`, the system libraries the static library needs as rustc reports them (`--print native-static-libs`) for that target, on one line of linker arguments in the form of a pkg-config `Libs.private` field;
 - unpacks each archive and builds a C program against it with CMake (`datum-connect-ffi/tests/archive`), once with the shared library and once with the static one. The program takes every SDK input from the unpacked archive, including the system libraries in `lib/datum_connect-static-libs.txt`, and fails if that file is missing or empty;
-- checks that the tag still points to the build commit, attests the archives and attaches them and their SHA-256 checksums (`libdatum_connect-<tag>-SHA256SUMS`) to the draft. The maintainer publishes the draft once the assets are ready.
+- packages the two glibc Linux archives, without building the library again, as `.deb` and `.rpm` packages with [nFPM](https://nfpm.goreleaser.com/) (`packaging/build.sh`). The workflow pins nFPM by version only and checks the download against the release's `checksums.txt`, whose Sigstore signature must come from nFPM's release workflow at that version's tag, so a Renovate update of the version needs no other change. Each architecture gets a runtime package, which installs only `libdatum_connect.so.<ABI version>` and carries the ABI version in its name (`libdatum-connect2`, `libdatum_connect2`), and a development package (`libdatum-connect-dev`, `libdatum_connect-devel`), which installs the `libdatum_connect.so` link, the static library, the header and `datum_connect.pc`, and depends on the runtime package of exactly its version. The runtime `.deb` carries a `shlibs` control file, `libdatum_connect <ABI version> libdatum-connect<ABI version> (>= <version>)`, so `dpkg-shlibdeps` gives a Debian package that links the library its dependency. nFPM writes no `shlibs` file and takes no other control files, so `packaging/build.sh` adds it to the control archive after nFPM builds the package and leaves the data archive as it is. The `.pc` file's `Libs.private` is the archive's `lib/datum_connect-static-libs.txt`. Both packages carry `LICENSE` and `NOTICE` under `/usr/share/doc/<package>`. The package version is the crate version, with a pre-release such as `0.2.0-rc.1` written `0.2.0~rc.1` and a pull request's build written `0.1.0~preview`, so both sort below the release. The packages are not signed, so a later job can sign them and publish apt and dnf repositories without changing how they are built;
+- installs the packages in `debian:12`, `ubuntu:22.04` and `fedora:latest` containers on x86_64 and arm64 runners (`packaging/test.sh`). It checks each package's file list, that the development package refuses to install without the runtime package, the Debian runtime package's `shlibs` file, builds `datum-connect-ffi/tests/archive` through pkg-config and runs it, checks on Debian and Ubuntu that `dpkg-shlibdeps` makes the shared-library build depend on the runtime package, then removes the packages and checks they leave no file behind;
+- checks that the tag still points to the build commit, attests the archives and packages and attaches them and their SHA-256 checksums (`libdatum_connect-<tag>-SHA256SUMS`) to the draft. The maintainer publishes the draft once the assets are ready.
 
-On a pull request that touches the library or the workflow, it builds and tests the archives and publishes nothing.
+On a pull request that touches the library, the packaging or the workflow, it builds and tests the archives and packages and publishes nothing.
 
 The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to iOS and Android without CMake or a C toolchain for the target.
 

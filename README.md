@@ -65,7 +65,7 @@ client.run(device).await
 
 ## Using it from C, Python or Node.js
 
-Each release attaches prebuilt shared and static libraries for Linux, macOS and Windows, so using the C library needs no Rust toolchain. [`datum-connect-ffi`](datum-connect-ffi) has a C example, the supported platforms and how to verify an archive. [`datum-connect-ffi/tests`](datum-connect-ffi/tests) shows the library driven from C, Python (`ctypes`) and Node.js (`koffi`).
+Each release attaches prebuilt shared and static libraries for Linux, macOS and Windows, so using the C library needs no Rust toolchain. For Debian, Ubuntu and Fedora on x86_64 and arm64, it also attaches `.deb` and `.rpm` packages: a runtime package (`libdatum-connect2` or `libdatum_connect2`) and a development package with the header, the static library and a pkg-config file (`libdatum-connect-dev` or `libdatum_connect-devel`). They need glibc 2.35 or later and are tested on Debian 12, Ubuntu 22.04 and the current Fedora. [`datum-connect-ffi`](datum-connect-ffi) has a C example, the supported platforms, the packages' contents and how to verify an archive or a package. [`datum-connect-ffi/tests`](datum-connect-ffi/tests) shows the library driven from C, Python (`ctypes`) and Node.js (`koffi`).
 
 ## Development
 

@@ -25,10 +25,36 @@ On Windows, pass the file's arguments to the MSVC linker (`link.exe`) after `dat
 
 [`tests/archive`](tests/archive) builds a C program this way with CMake.
 
-A release also carries `libdatum_connect-<tag>-SHA256SUMS` and a build provenance attestation for each archive:
+## Debian, Ubuntu and Fedora packages
+
+Each release also attaches `.deb` and `.rpm` packages of the glibc Linux library, for x86_64 and arm64. They need glibc 2.35 or later, and are tested on Debian 12, Ubuntu 22.04 and the current Fedora.
+
+| Package     | Debian and Ubuntu      | Fedora                   | Installs                                                                                                     |
+| ----------- | ---------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| Runtime     | `libdatum-connect2`    | `libdatum_connect2`      | `libdatum_connect.so.2` only                                                                                 |
+| Development | `libdatum-connect-dev` | `libdatum_connect-devel` | The `libdatum_connect.so` link, `libdatum_connect.a`, `datum_connect.h` and the `datum_connect.pc` pkg-config file |
+
+The runtime package's name carries the ABI version, so a later ABI can be installed next to this one. The development package depends on the runtime package of the same version. The library goes in `/usr/lib/<multiarch triplet>` on Debian and Ubuntu and in `/usr/lib64` on Fedora, with `LICENSE` and `NOTICE` under `/usr/share/doc/<package>`.
 
 ```sh
-gh attestation verify <archive> --repo datum-cloud/connect-rust
+sudo apt install ./libdatum-connect2_<version>-1_amd64.deb ./libdatum-connect-dev_<version>-1_amd64.deb
+sudo dnf install ./libdatum_connect2-<version>-1.x86_64.rpm ./libdatum_connect-devel-<version>-1.x86_64.rpm
+
+cc app.c $(pkg-config --cflags --libs datum_connect)
+```
+
+To link the static library instead, link `libdatum_connect.a` from the directory `pkg-config --variable=libdir datum_connect` prints, followed by the system libraries in the `.pc` file's `Libs.private`. [`tests/archive`](tests/archive) does both through CMake when `SDK_ROOT` is not set.
+
+The Debian runtime package has a `shlibs` file (`libdatum_connect 2 libdatum-connect2 (>= <version>)`), so when you build a Debian package of a program linked against the shared library, `dpkg-shlibdeps` (`${shlibs:Depends}`) adds the dependency on `libdatum-connect2` for you. It has no `symbols` file.
+
+The packages are not signed; check them against the checksums and attestations below.
+
+## Checksums and attestations
+
+A release also carries `libdatum_connect-<tag>-SHA256SUMS`, covering the archives and packages, and a build provenance attestation for each:
+
+```sh
+gh attestation verify <archive or package> --repo datum-cloud/connect-rust
 ```
 
 ## Example
