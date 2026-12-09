@@ -61,12 +61,13 @@ impl Fake {
 impl Tunnel for Arc<Fake> {
     fn run<'a>(
         &'a self,
-        token: &'a BearerToken,
+        credential: &'a Credential,
         _device: Arc<DeviceLink>,
         reporter: Arc<Reporter>,
     ) -> BoxFuture<'a, Error> {
         Box::pin(async move {
-            self.tokens.lock().unwrap().push(token.clone());
+            let token = credential.token().clone();
+            self.tokens.lock().unwrap().push(token);
             self.starts.lock().unwrap().push(Instant::now());
             let step = self.steps.lock().unwrap().pop_front();
             match step {
@@ -244,7 +245,7 @@ async fn core_06_stable_window_counts_from_first_up() {
     impl Tunnel for Moving {
         fn run<'a>(
             &'a self,
-            _t: &'a BearerToken,
+            _c: &'a Credential,
             _d: Arc<DeviceLink>,
             r: Arc<Reporter>,
         ) -> BoxFuture<'a, Error> {
@@ -601,7 +602,7 @@ async fn core_25_counters() {
     impl Tunnel for Counting {
         fn run<'a>(
             &'a self,
-            _t: &'a BearerToken,
+            _c: &'a Credential,
             _d: Arc<DeviceLink>,
             r: Arc<Reporter>,
         ) -> BoxFuture<'a, Error> {
@@ -673,7 +674,7 @@ async fn change_during_credential_fetch_resets_the_skip_and_backoff() {
 
         fn run<'a>(
             &'a self,
-            _token: &'a BearerToken,
+            _credential: &'a Credential,
             _device: Arc<DeviceLink>,
             reporter: Arc<Reporter>,
         ) -> BoxFuture<'a, Error> {
@@ -831,7 +832,7 @@ async fn tunnel_future_is_dropped_before_run_returns() {
     impl Tunnel for Holding {
         fn run<'a>(
             &'a self,
-            _t: &'a BearerToken,
+            _c: &'a Credential,
             _d: Arc<DeviceLink>,
             r: Arc<Reporter>,
         ) -> BoxFuture<'a, Error> {

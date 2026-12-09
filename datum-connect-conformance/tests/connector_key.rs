@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use datum_connect::credential::ConnectorKey;
 use datum_connect::masque::HttpMode;
-use datum_connect::{Client, Config, Error, ErrorKind, State};
+use datum_connect::{Client, Config, Error, ErrorKind, State, Transport};
 use datum_connect_conformance::{AuthorizedKey, H3Mode};
 
 // Galactic's interoperability vector, from
@@ -70,6 +70,34 @@ async fn cred_07_signs_a_fresh_token_for_every_attempt() {
     }
     let nonces: HashSet<_> = claims.iter().map(|c| c.nonce.clone()).collect();
     assert_eq!(nonces.len(), claims.len(), "a nonce was used twice");
+    h.stop().await;
+}
+
+// A move back to HTTP/3 signs its own token rather than reusing the
+// attempt's, which may have expired by the time the move comes.
+#[tokio::test]
+async fn cred_07_a_move_back_to_http3_signs_a_fresh_token() {
+    let p = key_provider().await;
+    p.set_h3(H3Mode::Refuse(503));
+    let cfg = masque_config(&p, HttpMode::Auto);
+    let source = Arc::new(key_source(&p));
+    let mut h = Harness::with(p, cfg, source);
+    h.wait(State::Fallback).await;
+    h.provider.set_h3(H3Mode::Normal);
+    h.wait(State::Up).await;
+
+    let admitted: Vec<_> = h
+        .provider
+        .requests()
+        .into_iter()
+        .filter(|r| r.status == 200)
+        .collect();
+    let transports: Vec<_> = admitted.iter().map(|r| r.transport).collect();
+    assert_eq!(transports, [Transport::H2, Transport::H3]);
+    let h2 = admitted[0].key_claims.clone().expect("a key token");
+    let h3 = admitted[1].key_claims.clone().expect("a key token");
+    assert_ne!(h3.nonce, h2.nonce, "the move reused the attempt's token");
+    assert!(h3.iat >= h2.iat, "{h2:?} {h3:?}");
     h.stop().await;
 }
 
