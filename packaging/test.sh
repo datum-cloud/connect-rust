@@ -5,7 +5,9 @@
 # Installs the libdatum_connect packages on a Debian, Ubuntu or Fedora
 # system, builds datum-connect-ffi/tests/archive against them through
 # pkg-config, runs its tests, then removes the packages and checks they
-# left no file behind. The release workflow runs it as root in a container
+# left no file behind. On Debian and Ubuntu it also checks the runtime
+# package's shlibs file, and that dpkg-shlibdeps turns a link against the
+# library into a dependency on that package. The release workflow runs it as root in a container
 # of each distribution:
 #
 #   packaging/test.sh <dir with the packages for this architecture>
@@ -50,7 +52,7 @@ if command -v dpkg >/dev/null; then
   esac
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends cmake gcc libc6-dev make pkg-config >/dev/null
+  apt-get install -y -qq --no-install-recommends cmake dpkg-dev gcc libc6-dev make pkg-config >/dev/null
 elif command -v rpm >/dev/null; then
   format=rpm
   runtime=$(pick 'libdatum_connect[0-9]*-*.rpm')
@@ -98,6 +100,18 @@ for p in runtime dev; do
   fi
 done
 
+# The runtime .deb names itself as the package that provides the library,
+# at its own upstream version or later.
+if [ $format = deb ]; then
+  upstream=$(dpkg-deb --field "$runtime" Version)
+  upstream=${upstream%-*}
+  shlibs_want="libdatum_connect $abi $runtime_name (>= $upstream)"
+  shlibs=$(dpkg-deb --ctrl-tarfile "$runtime" | tar -xOf - ./shlibs) ||
+    fail "the runtime package has no shlibs file"
+  echo "shlibs: $shlibs"
+  [ "$shlibs" = "$shlibs_want" ] || fail "the runtime package's shlibs is '$shlibs', want '$shlibs_want'"
+fi
+
 # The development package needs the runtime package of its own version:
 # installing it alone must fail.
 if [ $format = deb ]; then
@@ -124,6 +138,19 @@ fi
 cmake -S "$src/datum-connect-ffi/tests/archive" -B "$work/build" "$@"
 cmake --build "$work/build"
 ctest --test-dir "$work/build" --output-on-failure
+
+# What a Debian package of a program linked against the library gets as
+# its dependency.
+if [ $format = deb ]; then
+  mkdir -p "$work/shlibdeps/debian"
+  printf 'Source: consumer\n\nPackage: consumer\nArchitecture: any\n' > "$work/shlibdeps/debian/control"
+  depends=$(cd "$work/shlibdeps" && dpkg-shlibdeps -O "$work/build/archive_consumer_shared")
+  echo "dpkg-shlibdeps: $depends"
+  case "$depends" in
+    *"$runtime_name (>= $upstream)"*) ;;
+    *) fail "dpkg-shlibdeps does not make a program linked against the library depend on $runtime_name (>= $upstream)" ;;
+  esac
+fi
 
 if [ $format = deb ]; then
   apt-get purge -y -qq "$dev_name" "$runtime_name" >/dev/null

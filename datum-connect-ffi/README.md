@@ -43,7 +43,11 @@ sudo dnf install ./libdatum_connect2-<version>-1.x86_64.rpm ./libdatum_connect-d
 cc app.c $(pkg-config --cflags --libs datum_connect)
 ```
 
-To link the static library instead, link `libdatum_connect.a` from the directory `pkg-config --variable=libdir datum_connect` prints, followed by the system libraries in the `.pc` file's `Libs.private`. [`tests/archive`](tests/archive) does both through CMake when `SDK_ROOT` is not set. The packages are not signed; check them against the checksums and attestations below.
+To link the static library instead, link `libdatum_connect.a` from the directory `pkg-config --variable=libdir datum_connect` prints, followed by the system libraries in the `.pc` file's `Libs.private`. [`tests/archive`](tests/archive) does both through CMake when `SDK_ROOT` is not set.
+
+The Debian runtime package has a `shlibs` file (`libdatum_connect 2 libdatum-connect2 (>= <version>)`), so when you build a Debian package of a program linked against the shared library, `dpkg-shlibdeps` (`${shlibs:Depends}`) adds the dependency on `libdatum-connect2` for you. It has no `symbols` file.
+
+The packages are not signed; check them against the checksums and attestations below.
 
 ## Checksums and attestations
 
