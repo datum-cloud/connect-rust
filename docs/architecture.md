@@ -547,7 +547,7 @@ Language packages (`pyo3`/`maturin`, `napi-rs`) are a separate decision. They wo
 
 ### The test provider
 
-`datum-connect-conformance` provides `TestProvider`. It serves CONNECT-IP over HTTP/3 (quinn and h3 servers with extended CONNECT and datagrams) and HTTP/2 (`h2` server with `enable_connect_protocol`) on the same localhost port, with a generated self-signed certificate. A handle controls it between steps, covering every ability the contract's Conformance section lists:
+`datum-connect-conformance` provides `TestProvider`. It serves CONNECT-IP over HTTP/3 (quinn and h3 servers with extended CONNECT and datagrams) and HTTP/2 (`h2` server with `enable_connect_protocol`) on the same localhost port, with a generated self-signed certificate. To find a port free for both UDP and TCP, it lets one protocol pick a port and binds the other to it, taking turns at which protocol picks and holding each refused port until it finds a pair, since Windows refuses ports in its reserved ranges. A handle controls it between steps, covering every ability the contract's Conformance section lists:
 
 | Ability                                                       | Handle method                                                                                              |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
