@@ -22,8 +22,10 @@ use super::config::{DEFAULT_H3_RETRY, HttpMode, MAX_H3_RETRY, Resolved};
 use super::packet::{self, Verdict};
 use super::session::{Assignment, SendOutcome, Session};
 use super::{Config, DialError, h2, h3};
-use crate::client::{self, Reporter};
-use crate::credential::{BearerToken, BoxFuture};
+use crate::client::{self, Credential, Reporter};
+#[cfg(test)]
+use crate::credential::BearerToken;
+use crate::credential::BoxFuture;
 use crate::device::{self, DeviceLink};
 use crate::error::{Error, ErrorKind};
 use crate::network::{Path, Transport};
@@ -148,7 +150,14 @@ impl OffRouteLog {
 pub(crate) struct Tunnel {
     cfg: Arc<Resolved>,
     selector: Mutex<Selector>,
+    /// Stands in for the provider in tests: it gets each dial's transport
+    /// and token.
+    #[cfg(test)]
+    dialer: Option<Dialer>,
 }
+
+#[cfg(test)]
+type Dialer = Box<dyn Fn(Transport, BearerToken) -> Upgrade<'static> + Send + Sync>;
 
 impl Tunnel {
     pub(crate) fn new(config: Config) -> Result<Self, Error> {
@@ -161,6 +170,8 @@ impl Tunnel {
                 wait: base,
                 skip_until: None,
             }),
+            #[cfg(test)]
+            dialer: None,
         })
     }
 
@@ -168,16 +179,26 @@ impl Tunnel {
         self.selector.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn dial(&self, t: Transport, token: &BearerToken) -> Result<Session, DialError> {
+    /// Opens a session on `t`, with the token `credential` gives this dial.
+    async fn dial(&self, t: Transport, credential: &Credential) -> Result<Session, DialError> {
+        // The other HTTP version can't get past a source that fails.
+        let token = credential.for_dial().await.map_err(|error| DialError {
+            error,
+            try_other_transport: false,
+        })?;
+        #[cfg(test)]
+        if let Some(dialer) = &self.dialer {
+            return dialer(t, token).await;
+        }
         match t {
-            Transport::H3 => h3::dial(&self.cfg, token).await,
-            Transport::H2 => h2::dial(&self.cfg, token).await,
+            Transport::H3 => h3::dial(&self.cfg, &token).await,
+            Transport::H2 => h2::dial(&self.cfg, &token).await,
         }
     }
 
     /// Opens a session on the first transport that admits it. The flag is
     /// true when HTTP/3 was tried, or skipped, and HTTP/2 used instead.
-    async fn connect(&self, token: &BearerToken) -> Result<(Session, bool), Error> {
+    async fn connect(&self, credential: &Credential) -> Result<(Session, bool), Error> {
         let mut order: &[Transport] = match self.cfg.http {
             HttpMode::H3 => &[Transport::H3],
             HttpMode::H2 => &[Transport::H2],
@@ -193,7 +214,7 @@ impl Tunnel {
         }
         let mut last = Error::transient("masque: no transport");
         for (i, t) in order.iter().enumerate() {
-            match self.dial(*t, token).await {
+            match self.dial(*t, credential).await {
                 Ok(s) => return Ok((s, i > 0 || skipped)),
                 Err(d) => {
                     if !d.try_other_transport {
@@ -212,11 +233,11 @@ impl Tunnel {
 
     async fn attempt(
         &self,
-        token: &BearerToken,
+        credential: &Credential,
         link: Arc<DeviceLink>,
         reporter: Arc<Reporter>,
     ) -> Error {
-        let (first, fallback) = match self.connect(token).await {
+        let (first, fallback) = match self.connect(credential).await {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -224,7 +245,9 @@ impl Tunnel {
             self.selector().h3_up();
         }
         let move_back = fallback && self.cfg.http == HttpMode::Auto && self.cfg.h3_retry.is_some();
-        let dial_h3 = || -> Upgrade<'_> { Box::pin(h3::dial(&self.cfg, token)) };
+        // Each move dials with a token of its own: a Connector key's first
+        // token has expired by the time a move comes 5 minutes in.
+        let dial_h3 = || -> Upgrade<'_> { Box::pin(self.dial(Transport::H3, credential)) };
         self.forward(first, fallback, move_back, &dial_h3, link, reporter)
             .await
     }
@@ -488,11 +511,11 @@ impl client::Tunnel for Tunnel {
 
     fn run<'a>(
         &'a self,
-        token: &'a BearerToken,
+        credential: &'a Credential,
         device: Arc<DeviceLink>,
         reporter: Arc<Reporter>,
     ) -> BoxFuture<'a, Error> {
-        Box::pin(self.attempt(token, device, reporter))
+        Box::pin(self.attempt(credential, device, reporter))
     }
 }
 
@@ -701,6 +724,7 @@ mod tests {
 
     use super::*;
     use crate::client::{Client, State};
+    use crate::credential::{ConnectorKey, CredentialSource, Static, TOKEN_LIFETIME, Target};
     use crate::device::{Device, DeviceIo, IoFuture};
     use crate::masque::capsule::parse_route_advertisement;
     use crate::masque::capsule::tests::range_v6;
@@ -1061,6 +1085,187 @@ mod tests {
         .await;
         assert_eq!(client.state(), State::Up);
         assert_eq!(client.stats().packets_out, 1);
+    }
+
+    /// The Unix time the paused clock starts at.
+    const EPOCH: u64 = 1_800_000_000;
+
+    /// A Connector key that issues its tokens on the paused clock, with a
+    /// count for a nonce. It keeps the issue time and nonce of each token it
+    /// signed, so a fake provider can check a token's age as Galactic's
+    /// authority does.
+    struct PausedKey {
+        key: ConnectorKey,
+        start: Instant,
+        signed: Mutex<Vec<(BearerToken, u64, u8)>>,
+    }
+
+    impl PausedKey {
+        fn new() -> Self {
+            let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+            let key = ConnectorKey::new(
+                &seed,
+                "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+                "ns/vpc",
+            )
+            .unwrap();
+            Self {
+                key,
+                start: Instant::now(),
+                signed: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn now(&self) -> u64 {
+            EPOCH + self.start.elapsed().as_secs()
+        }
+
+        /// The issue time and nonce of `token`, if this source signed it.
+        fn claims(&self, token: &BearerToken) -> Option<(u64, u8)> {
+            let signed = self.signed.lock().unwrap();
+            signed
+                .iter()
+                .find(|(t, _, _)| t == token)
+                .map(|(_, iat, nonce)| (*iat, *nonce))
+        }
+    }
+
+    impl CredentialSource for PausedKey {
+        fn credential(&self) -> BoxFuture<'_, Result<BearerToken, Error>> {
+            Box::pin(async { Err(Error::transient("needs a target")) })
+        }
+
+        fn credential_for<'a>(
+            &'a self,
+            target: &'a Target,
+        ) -> BoxFuture<'a, Result<BearerToken, Error>> {
+            Box::pin(async move {
+                let mut signed = self.signed.lock().unwrap();
+                let nonce = u8::try_from(signed.len()).unwrap();
+                let iat = self.now();
+                let token = self.key.sign_at(target.host(), iat, &[nonce; 16])?;
+                let token = BearerToken::new(token.as_str())?;
+                signed.push((token.clone(), iat, nonce));
+                Ok(token)
+            })
+        }
+
+        fn connector_key(&self) -> Option<&ConnectorKey> {
+            Some(&self.key)
+        }
+    }
+
+    type Dials = Arc<Mutex<Vec<(Transport, BearerToken)>>>;
+
+    /// A tunnel whose dials go to fake sessions after `check` passes the
+    /// token. The first HTTP/3 dial finds UDP blocked, so the tunnel comes
+    /// up on HTTP/2 and moves back to HTTP/3 after `h3_retry`. It records
+    /// every dial, and returns the provider's ends, which keep the sessions
+    /// open.
+    fn moving_tunnel(
+        h3_retry: Duration,
+        check: impl Fn(&BearerToken) -> Result<(), Error> + Send + Sync + 'static,
+    ) -> (Tunnel, Dials, Vec<Remote>) {
+        let config = Config::new("masque.example.net", "ns/vpc").with_h3_retry(Some(h3_retry));
+        let mut tunnel = Tunnel::new(config).unwrap();
+        let (h2, h2_remote) = session(Transport::H2, false);
+        let (h3, h3_remote) = session(Transport::H3, false);
+        let h2 = Mutex::new(Some(h2));
+        let h3 = Mutex::new(Some(h3));
+        let dials = Dials::default();
+        let seen = dials.clone();
+        tunnel.dialer = Some(Box::new(move |t, token| {
+            let mut seen = seen.lock().unwrap();
+            let first_h3 = t == Transport::H3 && !seen.iter().any(|(t, _)| *t == Transport::H3);
+            seen.push((t, token.clone()));
+            let result = if first_h3 {
+                Err(DialError::new(Error::transient("UDP blocked")))
+            } else if let Err(e) = check(&token) {
+                Err(DialError::new(e))
+            } else {
+                let next = if t == Transport::H3 { &h3 } else { &h2 };
+                Ok(next.lock().unwrap().take().expect("one dial per transport"))
+            };
+            Box::pin(async move { result })
+        }));
+        (tunnel, dials, vec![h2_remote, h3_remote])
+    }
+
+    // Issue 59: a Connector-key token lives at most 300 seconds, so a move
+    // back to HTTP/3 more than 5 minutes into the attempt signs a new one,
+    // and the provider, which refuses an expired token, admits it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_move_back_signs_a_fresh_connector_key_token() {
+        const MOVE_AFTER: Duration = Duration::from_secs(310);
+        let key = Arc::new(PausedKey::new());
+        let checker = key.clone();
+        let (tunnel, dials, _remotes) = moving_tunnel(MOVE_AFTER, move |token| {
+            let Some((iat, _)) = checker.claims(token) else {
+                return Err(Error::credential_refused(401, "unknown token"));
+            };
+            if checker.now() >= iat + TOKEN_LIFETIME.as_secs() {
+                return Err(Error::credential_refused(401, "expired token"));
+            }
+            Ok(())
+        });
+        let source: Arc<dyn CredentialSource> = key.clone();
+        let target = Target::new("masque.example.net", "ns/vpc");
+        let first = source.credential_for(&target).await.unwrap();
+        let credential = Credential::new(first, &source, &target);
+        let (reporter, client) = Reporter::detached();
+        let (dev, _tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let attempt = tunnel.attempt(&credential, link, reporter);
+        during(attempt, async {
+            until(&client, "fallback", |c| c.state() == State::Fallback).await;
+            until(&client, "the move back to HTTP/3", |c| {
+                c.state() == State::Up
+            })
+            .await;
+        })
+        .await;
+
+        let dials = dials.lock().unwrap().clone();
+        let transports: Vec<Transport> = dials.iter().map(|(t, _)| *t).collect();
+        assert_eq!(transports, [Transport::H3, Transport::H2, Transport::H3]);
+        let claims: Vec<(u64, u8)> = dials.iter().map(|(_, t)| key.claims(t).unwrap()).collect();
+        let (iat, nonce) = claims[2];
+        assert!(
+            claims[..2].iter().all(|(_, n)| *n != nonce),
+            "the move reused a nonce: {claims:?}"
+        );
+        assert!(
+            iat >= claims[1].0 + MOVE_AFTER.as_secs(),
+            "the move's token was issued before the move: {claims:?}"
+        );
+    }
+
+    // Other sources are asked once per attempt: a move dials with the
+    // attempt's token.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_back_reuses_the_token_of_other_sources() {
+        let (tunnel, dials, _remotes) = moving_tunnel(DEFAULT_H3_RETRY, |_| Ok(()));
+        let source: Arc<dyn CredentialSource> = Arc::new(Static::new("tok").unwrap());
+        let target = Target::new("masque.example.net", "ns/vpc");
+        let first = source.credential_for(&target).await.unwrap();
+        let credential = Credential::new(first, &source, &target);
+        let (reporter, client) = Reporter::detached();
+        let (dev, _tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let attempt = tunnel.attempt(&credential, link, reporter);
+        during(attempt, async {
+            until(&client, "fallback", |c| c.state() == State::Fallback).await;
+            until(&client, "the move back to HTTP/3", |c| {
+                c.state() == State::Up
+            })
+            .await;
+        })
+        .await;
+
+        let dials = dials.lock().unwrap().clone();
+        assert_eq!(dials.len(), 3);
+        let tok = BearerToken::new("tok").unwrap();
+        assert!(dials.iter().all(|(_, t)| *t == tok));
     }
 
     // A send waiting on HTTP/2 flow control must not stop the loop from

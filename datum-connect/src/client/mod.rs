@@ -233,10 +233,61 @@ pub(crate) trait Tunnel: Send + Sync {
 
     fn run<'a>(
         &'a self,
-        token: &'a BearerToken,
+        credential: &'a Credential,
         device: Arc<DeviceLink>,
         reporter: Arc<Reporter>,
     ) -> BoxFuture<'a, Error>;
+}
+
+/// What a tunnel attempt dials with. The attempt's first dial carries the
+/// token the client fetched for the attempt, the one the refusal rules
+/// compare with a refetched one. Every later dial of the attempt, such as
+/// the other HTTP version or a move back to HTTP/3, asks a Connector key for
+/// a newly signed token: a key token lives at most 300 seconds, and a move
+/// can come long after the attempt started. Every other source's token is
+/// reused for the whole attempt, as the source is asked once per attempt.
+pub(crate) struct Credential {
+    token: BearerToken,
+    dialed: AtomicBool,
+    /// The source and target to sign with, for a Connector key only.
+    key: Option<(Arc<dyn CredentialSource>, Target)>,
+}
+
+impl Credential {
+    pub(crate) fn new(
+        token: BearerToken,
+        source: &Arc<dyn CredentialSource>,
+        target: &Target,
+    ) -> Self {
+        Self {
+            token,
+            dialed: AtomicBool::new(false),
+            key: source
+                .connector_key()
+                .is_some()
+                .then(|| (source.clone(), target.clone())),
+        }
+    }
+
+    /// The token the client fetched for this attempt.
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> &BearerToken {
+        &self.token
+    }
+
+    /// The token for the attempt's next dial.
+    pub(crate) async fn for_dial(&self) -> Result<BearerToken, Error> {
+        if !self.dialed.swap(true, Ordering::AcqRel) {
+            return Ok(self.token.clone());
+        }
+        match &self.key {
+            Some((source, target)) => source
+                .credential_for(target)
+                .await
+                .map_err(|_| source_failure()),
+            None => Ok(self.token.clone()),
+        }
+    }
 }
 
 struct Snapshot {
@@ -573,9 +624,10 @@ impl Client {
                 wait = inner.backoff.initial;
             }
             let reporter = Arc::new(Reporter::new(inner.clone()));
+            let credential = Credential::new(token.clone(), &inner.credential, &inner.target);
             let ended = tokio::select! {
                 _ = inner.changed() => Ended::NetworkChanged,
-                e = inner.tunnel.run(&token, link.clone(), reporter.clone()) => Ended::Tunnel(e),
+                e = inner.tunnel.run(&credential, link.clone(), reporter.clone()) => Ended::Tunnel(e),
             };
             let first_up = reporter.end();
             if first_up.is_some() {
@@ -951,7 +1003,7 @@ impl Reporter {
         impl Tunnel for Never {
             fn run<'a>(
                 &'a self,
-                _token: &'a BearerToken,
+                _credential: &'a Credential,
                 _device: Arc<DeviceLink>,
                 _reporter: Arc<Reporter>,
             ) -> BoxFuture<'a, Error> {

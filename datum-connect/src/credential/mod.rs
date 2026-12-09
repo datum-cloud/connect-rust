@@ -8,7 +8,8 @@
 //! connection attempt, and once more after the provider refuses one, so a
 //! source that rereads a file or an environment variable picks up a rotated
 //! credential without a restart. A [`ConnectorKey`] signs a new token for
-//! every attempt.
+//! every attempt, and for every later dial within one, such as a move back
+//! to HTTP/3, since its tokens expire after [`TOKEN_LIFETIME`].
 
 mod grant;
 mod key;
