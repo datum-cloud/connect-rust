@@ -22,6 +22,9 @@ pub(crate) enum Verdict {
     Send(Bytes),
     /// Don't send it; count it as dropped.
     Drop(&'static str),
+    /// Don't send it, because its destination is outside every assigned
+    /// route; count it as dropped.
+    OffRoute(Ipv6Addr),
     /// Don't send it; write this ICMPv6 Packet Too Big back to the device.
     TooBig(Bytes),
 }
@@ -39,7 +42,7 @@ pub(crate) fn outbound(pkt: &[u8], net: &Network, max: usize) -> Verdict {
         return Verdict::Drop("source outside the assigned prefix");
     }
     if !net.routes.iter().any(|r| r.contains(&dst)) {
-        return Verdict::Drop("destination outside the routes");
+        return Verdict::OffRoute(dst);
     }
     if pkt[7] <= 1 {
         return Verdict::Drop("hop limit would reach zero");
@@ -150,10 +153,10 @@ pub(crate) mod tests {
             outbound(&ipv6("2001:db8:2::1", "2001:db8:ff::9", 60, 64), &n, 1500),
             Verdict::Drop(_)
         ));
-        assert!(matches!(
+        assert_eq!(
             outbound(&ipv6("2001:db8:1::1", "2001:db8:fe::9", 60, 64), &n, 1500),
-            Verdict::Drop(_)
-        ));
+            Verdict::OffRoute("2001:db8:fe::9".parse().unwrap())
+        );
         assert!(matches!(outbound(&[0x45; 60], &n, 1500), Verdict::Drop(_)));
         assert!(matches!(outbound(&[0x60; 10], &n, 1500), Verdict::Drop(_)));
     }

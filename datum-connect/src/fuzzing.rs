@@ -211,7 +211,7 @@ pub fn packet_filter(data: &[u8]) {
         && pkt[7] > 1;
 
     match packet::outbound(pkt, &net, max) {
-        packet::Verdict::Drop(_) => {
+        packet::Verdict::Drop(_) | packet::Verdict::OffRoute(_) => {
             assert!(!allowed, "dropped a packet the rules allow");
         }
         packet::Verdict::Send(out) => {
@@ -614,14 +614,13 @@ mod tests {
                 "{name}"
             );
         }
-        for name in [
-            "hop_limit_expiring",
-            "outside_prefix",
-            "outside_routes",
-            "ipv4",
-        ] {
+        for name in ["hop_limit_expiring", "outside_prefix", "ipv4"] {
             assert!(matches!(verdict(name), packet::Verdict::Drop(_)), "{name}");
         }
+        assert!(matches!(
+            verdict("outside_routes"),
+            packet::Verdict::OffRoute(_)
+        ));
 
         let routes = |name: &str| {
             let input = get("network", name);

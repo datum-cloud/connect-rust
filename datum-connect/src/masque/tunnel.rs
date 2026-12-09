@@ -5,6 +5,7 @@
 //! One tunnel attempt: choosing a transport, forwarding packets, following
 //! network updates, and moving from HTTP/2 back to HTTP/3.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,15 @@ const REPLY_WAIT: Duration = Duration::from_secs(1);
 const RECEIVE_BURST: u32 = 64;
 
 const IPV6_HEADER: usize = 40;
+
+/// How many destinations outside the routes the forward loop remembers
+/// having logged at info. Past this, the one dropped longest ago is
+/// forgotten, so a flood of distinct destinations can't grow memory.
+const OFF_ROUTE_SEEN: usize = 256;
+
+/// The shortest time between two debug lines about packets dropped toward
+/// a destination already logged at info.
+const OFF_ROUTE_DEBUG_EVERY: Duration = Duration::from_secs(10);
 
 /// An attempt to open the HTTP/3 session a tunnel on HTTP/2 moves to.
 type Upgrade<'a> = BoxFuture<'a, Result<Session, DialError>>;
@@ -79,6 +89,58 @@ impl Selector {
         self.wait = (self.wait.max(self.base) * 2).min(MAX_H3_RETRY.max(self.base));
         self.skip_until = Some(Instant::now() + self.wait);
         self.wait
+    }
+}
+
+/// What to log for a packet dropped because its destination is outside
+/// the routes.
+#[derive(Debug, PartialEq, Eq)]
+enum OffRouteLine {
+    /// The first drop toward this destination: one line at info.
+    Info,
+    /// A later drop: a line at debug, with how many drops went unlogged
+    /// since the last debug line.
+    Debug { suppressed: u64 },
+    /// A later drop inside the debug rate limit: no line.
+    Quiet,
+}
+
+/// Decides how the forward loop logs packets dropped because their
+/// destination is outside the routes. The first drop toward a destination
+/// logs at info; later ones log at debug, at most once per
+/// `OFF_ROUTE_DEBUG_EVERY` for all destinations together.
+#[derive(Default)]
+struct OffRouteLog {
+    /// Destinations already logged at info, the most recent last.
+    seen: VecDeque<Ipv6Addr>,
+    last_debug: Option<Instant>,
+    suppressed: u64,
+}
+
+impl OffRouteLog {
+    fn record(&mut self, dst: Ipv6Addr, now: Instant) -> OffRouteLine {
+        let Some(i) = self.seen.iter().position(|a| *a == dst) else {
+            if self.seen.len() == OFF_ROUTE_SEEN {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(dst);
+            return OffRouteLine::Info;
+        };
+        if i + 1 != self.seen.len() {
+            self.seen.remove(i);
+            self.seen.push_back(dst);
+        }
+        if self
+            .last_debug
+            .is_some_and(|t| now.saturating_duration_since(t) < OFF_ROUTE_DEBUG_EVERY)
+        {
+            self.suppressed += 1;
+            return OffRouteLine::Quiet;
+        }
+        self.last_debug = Some(now);
+        OffRouteLine::Debug {
+            suppressed: std::mem::take(&mut self.suppressed),
+        }
     }
 }
 
@@ -206,6 +268,7 @@ impl Tunnel {
             link: link.clone(),
             busy: None,
         };
+        let mut off_route = OffRouteLog::default();
 
         loop {
             let ready = assigned && assignment.has_changed().is_ok_and(|changed| !changed);
@@ -239,6 +302,21 @@ impl Tunnel {
                         Verdict::Drop(why) => {
                             debug!(why, "dropping a packet from the device");
                             reporter.dropped();
+                        }
+                        Verdict::OffRoute(dst) => {
+                            reporter.dropped();
+                            match off_route.record(dst, Instant::now()) {
+                                OffRouteLine::Info => info!(
+                                    destination = %dst,
+                                    "dropping packets to an address outside the assigned routes"
+                                ),
+                                OffRouteLine::Debug { suppressed } => debug!(
+                                    destination = %dst,
+                                    suppressed,
+                                    "dropping a packet to an address outside the assigned routes"
+                                ),
+                                OffRouteLine::Quiet => {}
+                            }
                         }
                         Verdict::TooBig(ptb) => {
                             reporter.dropped();
@@ -1107,6 +1185,106 @@ mod tests {
         assert_eq!(ptb.len(), 1280);
         assert_eq!(ptb[40], 2);
         assert_eq!(client.stats().dropped, 1);
+    }
+
+    #[test]
+    fn off_route_logs_info_first_then_rate_limited_debug() {
+        let mut log = OffRouteLog::default();
+        let a: Ipv6Addr = "2001:db8:fe::1".parse().unwrap();
+        let b: Ipv6Addr = "2001:db8:fe::2".parse().unwrap();
+        let t = Instant::now();
+        assert_eq!(log.record(a, t), OffRouteLine::Info);
+        assert_eq!(log.record(b, t), OffRouteLine::Info);
+        assert_eq!(log.record(a, t), OffRouteLine::Debug { suppressed: 0 });
+        assert_eq!(log.record(a, t), OffRouteLine::Quiet);
+        assert_eq!(log.record(b, t), OffRouteLine::Quiet);
+        let later = t + OFF_ROUTE_DEBUG_EVERY - Duration::from_millis(1);
+        assert_eq!(log.record(a, later), OffRouteLine::Quiet);
+        let after = t + OFF_ROUTE_DEBUG_EVERY;
+        assert_eq!(log.record(b, after), OffRouteLine::Debug { suppressed: 3 });
+        assert_eq!(log.record(a, after), OffRouteLine::Quiet);
+    }
+
+    #[test]
+    fn off_route_remembers_a_bounded_set() {
+        let mut log = OffRouteLog::default();
+        let t = Instant::now();
+        let addr = |i: usize| Ipv6Addr::from((0x2001_0db8_00fe_u128 << 80) | i as u128);
+        for i in 0..OFF_ROUTE_SEEN * 4 {
+            assert_eq!(log.record(addr(i), t), OffRouteLine::Info);
+        }
+        assert_eq!(log.seen.len(), OFF_ROUTE_SEEN);
+        // The oldest were forgotten; the most recent are still known.
+        assert_eq!(log.record(addr(0), t), OffRouteLine::Info);
+        assert_ne!(
+            log.record(addr(OFF_ROUTE_SEEN * 4 - 1), t),
+            OffRouteLine::Info
+        );
+        assert_eq!(log.seen.len(), OFF_ROUTE_SEEN);
+    }
+
+    /// Collects what a `tracing` subscriber writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Packets to an address outside the routes: the first drop names the
+    // address at info, later ones log at debug at most once per interval,
+    // and every one is counted.
+    #[tokio::test(start_paused = true)]
+    async fn off_route_drops_log_the_destination_once_and_count_every_packet() {
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h3, mut remote) = session(Transport::H3, false);
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        const OFF_ROUTE: &str = "2001:db8:9::1";
+        const SENT: u64 = 20;
+        during(forward, async {
+            for _ in 0..SENT {
+                tx.send(Bytes::from(ipv6(LOCAL, OFF_ROUTE, 100, 64)))
+                    .await
+                    .unwrap();
+            }
+            until(&client, "every drop counted", |c| c.stats().dropped == SENT).await;
+        })
+        .await;
+        assert!(remote.sent.try_recv().is_err());
+        assert_eq!(client.stats().packets_out, 0);
+
+        let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("outside the assigned routes"))
+            .collect();
+        let info: Vec<&&str> = lines.iter().filter(|l| l.contains(" INFO ")).collect();
+        let debug: Vec<&&str> = lines.iter().filter(|l| l.contains("DEBUG")).collect();
+        assert_eq!(info.len(), 1, "{out}");
+        assert!(info[0].contains(OFF_ROUTE), "{out}");
+        // Every packet arrived within one interval: one debug line, the
+        // rest suppressed.
+        assert_eq!(debug.len(), 1, "{out}");
+        assert!(debug[0].contains(OFF_ROUTE), "{out}");
     }
 
     /// A device that refuses its first write the way a TUN interface
