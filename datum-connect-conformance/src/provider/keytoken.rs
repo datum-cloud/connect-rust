@@ -53,8 +53,9 @@ pub struct KeyClaims {
 pub(crate) enum Refused {
     /// 401: malformed, unknown, badly signed, expired or misaddressed.
     Unauthenticated(&'static str),
-    /// 403: the key is authorized for another VPC.
-    OtherVpc,
+    /// 403: the key is authorized for another VPC. The token's claims
+    /// are good.
+    OtherVpc(Box<KeyClaims>),
 }
 
 /// Checks `token`, without its `dck1.` prefix, for a request for `vpc` sent
@@ -64,8 +65,8 @@ pub(crate) fn check(
     key: Option<&AuthorizedKey>,
     vpc: &str,
     host: &str,
-) -> Result<KeyClaims, (Refused, Option<KeyClaims>)> {
-    let fail = |why| (Refused::Unauthenticated(why), None);
+) -> Result<KeyClaims, Refused> {
+    let fail = Refused::Unauthenticated;
     let (payload, signature) = token.split_once('.').ok_or_else(|| fail("not P.S"))?;
     let raw = decode(payload).ok_or_else(|| fail("payload is not base64url"))?;
     let signature = decode(signature).ok_or_else(|| fail("signature is not base64url"))?;
@@ -107,7 +108,7 @@ pub(crate) fn check(
         return Err(fail("token is for another host"));
     }
     if key.vpc != vpc {
-        return Err((Refused::OtherVpc, Some(claims)));
+        return Err(Refused::OtherVpc(Box::new(claims)));
     }
     Ok(claims)
 }
@@ -167,7 +168,7 @@ pub fn decode(s: &str) -> Option<Vec<u8>> {
 }
 
 fn hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())

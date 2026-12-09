@@ -348,11 +348,11 @@ impl Shared {
                     *key_claims = Some(claims);
                     Ok(())
                 }
-                Err((keytoken::Refused::OtherVpc, claims)) => {
-                    *key_claims = claims;
+                Err(keytoken::Refused::OtherVpc(claims)) => {
+                    *key_claims = Some(*claims);
                     Err(response(403, &[]))
                 }
-                Err((keytoken::Refused::Unauthenticated(why), _)) => {
+                Err(keytoken::Refused::Unauthenticated(why)) => {
                     tracing::debug!(why, "key token refused");
                     Err(response(401, &[]))
                 }
