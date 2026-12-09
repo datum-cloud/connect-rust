@@ -14,6 +14,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 
 use super::request;
+use crate::credential::Target;
 use crate::error::Error;
 
 /// Which HTTP versions the tunnel may use.
@@ -287,6 +288,13 @@ fn valid_vpc(vpc: &str) -> bool {
 }
 
 impl Config {
+    /// The authority's host and the VPC, which a signing credential source
+    /// binds its tokens to.
+    pub(crate) fn target(&self) -> Result<Target, Error> {
+        let (host, _) = split_host_port(&self.authority, "authority")?;
+        Ok(Target::new(host, self.vpc.as_str()))
+    }
+
     pub(crate) fn resolve(self) -> Result<Resolved, Error> {
         let (auth_host, auth_port) = split_host_port(&self.authority, "authority")?;
         let endpoint = match &self.endpoint {

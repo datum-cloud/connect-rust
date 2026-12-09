@@ -950,7 +950,7 @@ async fn masque_24_no_sdk_version_is_admitted() {
 async fn masque_25_refused_contract_version_is_incompatible() {
     for mode in [HttpMode::Auto, HttpMode::H2] {
         let p = TestProvider::start(ProviderOptions {
-            contract_versions: vec!["0.1".into(), "0.3".into()],
+            contract_versions: vec!["0.1".into(), "0.4".into()],
             ..Default::default()
         })
         .await
@@ -960,7 +960,7 @@ async fn masque_25_refused_contract_version_is_incompatible() {
         let mut h = Harness::with(p, cfg, cred);
         let e = h.wait(State::Incompatible).await;
         let want = ErrorKind::IncompatibleContract {
-            supported: vec!["0.1".into(), "0.3".into()],
+            supported: vec!["0.1".into(), "0.4".into()],
         };
         assert_eq!(e.error.unwrap().kind(), &want);
         assert_eq!(h.result().await.unwrap_err().kind(), &want);
