@@ -251,7 +251,10 @@ pub(crate) async fn read_capsules(
                         changed
                     });
                     if had && prefix.is_none() {
-                        return Error::transient("masque: provider withdrew the IPv6 assignment");
+                        return Error::new(
+                            ErrorKind::NoAssignment,
+                            "masque: provider withdrew the IPv6 assignment",
+                        );
                     }
                 }
                 capsule::ROUTE_ADVERTISEMENT => {
@@ -437,6 +440,7 @@ mod tests {
         )
         .await;
         assert!(err.to_string().contains("withdrew"));
+        assert_eq!(err.kind(), &ErrorKind::NoAssignment);
         assert_eq!(a.prefix, None);
     }
 
