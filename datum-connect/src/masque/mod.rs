@@ -32,9 +32,15 @@ pub(crate) struct DialError {
 impl DialError {
     /// A failure the other HTTP version may get past. One the provider
     /// decided, such as a session ended for its credential or because
-    /// another client took over, it won't.
+    /// another client took over, it won't. Nor will a session the provider
+    /// admitted but assigned no IPv6 prefix: that ends the attempt with
+    /// `NoAssignment`, and the next attempt comes after the backoff.
     pub(crate) fn new(error: Error) -> Self {
-        let decided = error.is_terminal() || *error.kind() == crate::ErrorKind::CredentialRefused;
+        let decided = error.is_terminal()
+            || matches!(
+                error.kind(),
+                crate::ErrorKind::CredentialRefused | crate::ErrorKind::NoAssignment
+            );
         Self {
             error,
             try_other_transport: !decided,

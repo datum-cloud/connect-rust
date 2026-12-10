@@ -579,6 +579,10 @@ fn handle_constructors_reject_a_null_destination() {
             datum_connect_credential_callback(Some(refuse_credential), null_mut(), null_mut()),
         );
         rejected(
+            "out_source",
+            connector_key(&KEY_SEED, KEY_ID, "ns/vpc", 1, null_mut()),
+        );
+        rejected(
             "out_device",
             datum_connect_device_packets_new(Some(drop_packet), null_mut(), 1, null_mut()),
         );
@@ -763,6 +767,115 @@ fn config_is_validated() {
         datum_connect_credential_source_free(cred);
     }
     assert!(client.is_null());
+}
+
+/// The seed of Galactic's test vector, 0x00 to 0x1f, and its key ID.
+const KEY_SEED: [u8; 32] = {
+    let mut seed = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        seed[i] = i as u8;
+        i += 1;
+    }
+    seed
+};
+const KEY_ID: &str = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";
+
+/// A Connector-key source for the seed, key ID, VPC and propagation given.
+fn connector_key(
+    seed: &[u8],
+    key_id: &str,
+    vpc: &str,
+    propagation_ms: u64,
+    out: *mut *mut datum_connect_credential_source,
+) -> datum_connect_status {
+    // SAFETY: live buffers, and an out-parameter that is writable or NULL.
+    unsafe {
+        datum_connect_credential_connector_key(
+            seed.as_ptr(),
+            seed.len(),
+            key_id.as_ptr().cast(),
+            key_id.len(),
+            vpc.as_ptr().cast(),
+            vpc.len(),
+            propagation_ms,
+            out,
+        )
+    }
+}
+
+#[test]
+fn connector_key_checks_its_inputs() {
+    let mut src = null_mut();
+    for (seed, key_id) in [
+        (&KEY_SEED[..31], KEY_ID),
+        (&KEY_SEED[..], &KEY_ID[..63]),
+        (&[7u8; 32][..], KEY_ID),
+    ] {
+        assert_eq!(
+            connector_key(seed, key_id, "ns/vpc", 30_000, &mut src),
+            DATUM_CONNECT_ERR_INVALID_CONFIG
+        );
+        assert!(src.is_null());
+        assert!(!last_error().is_empty());
+    }
+
+    // The seed's hex in the key ID slot is refused without the error
+    // handing the seed back to the caller.
+    let seed_hex: String = KEY_SEED.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        connector_key(&KEY_SEED, &seed_hex, "ns/vpc", 30_000, &mut src),
+        DATUM_CONNECT_ERR_INVALID_CONFIG
+    );
+    assert!(src.is_null());
+    let message = last_error();
+    assert!(!message.is_empty());
+    assert!(!message.contains(&seed_hex), "{message}");
+
+    // The client checks the source against its configuration: the VPC,
+    // an authority that is a host name, and a positive propagation.
+    let cfg = config();
+    let mut client = null_mut();
+    for (vpc, propagation) in [
+        ("ns/other", DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS),
+        ("ns/vpc", 0),
+    ] {
+        ok(connector_key(&KEY_SEED, KEY_ID, vpc, propagation, &mut src));
+        // SAFETY: live handles and a writable out-parameter.
+        unsafe {
+            assert_eq!(
+                datum_connect_client_new(cfg, src, &mut client),
+                DATUM_CONNECT_ERR_INVALID_CONFIG
+            );
+            datum_connect_credential_source_free(src);
+        }
+        assert!(client.is_null());
+    }
+    ok(connector_key(
+        &KEY_SEED,
+        KEY_ID,
+        "ns/vpc",
+        DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS,
+        &mut src,
+    ));
+    // SAFETY: live handles and strings, each freed once.
+    unsafe {
+        ok(datum_connect_client_new(cfg, src, &mut client));
+        datum_connect_client_free(client);
+        ok(datum_connect_config_set_authority(
+            cfg,
+            c"192.0.2.1".as_ptr(),
+            9,
+        ));
+        client = null_mut();
+        assert_eq!(
+            datum_connect_client_new(cfg, src, &mut client),
+            DATUM_CONNECT_ERR_INVALID_CONFIG
+        );
+        assert!(client.is_null());
+        datum_connect_credential_source_free(src);
+        datum_connect_config_free(cfg);
+    }
 }
 
 #[test]

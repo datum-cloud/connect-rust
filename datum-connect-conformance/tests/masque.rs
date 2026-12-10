@@ -492,9 +492,17 @@ async fn masque_26_received_packets_outside_the_prefix_are_dropped_and_counted()
     }
 }
 
+/// Each HTTP setting, and the transport its sessions use: automatic mode
+/// starts on HTTP/3 and falls back only when HTTP/3 fails.
+const MODES: [(HttpMode, Transport); 3] = [
+    (HttpMode::H3, Transport::H3),
+    (HttpMode::H2, Transport::H2),
+    (HttpMode::Auto, Transport::H3),
+];
+
 #[tokio::test]
 async fn masque_27_no_assignment_reports_down_and_retries_with_backoff() {
-    for mode in BOTH {
+    for (mode, transport) in MODES {
         let p = provider().await;
         p.set_opening(false, false);
         let cfg = masque_config(&p, mode).with_test_timers(
@@ -512,20 +520,64 @@ async fn masque_27_no_assignment_reports_down_and_retries_with_backoff() {
             Backoff::new(Duration::from_millis(400), Duration::from_millis(400)),
         );
         let d = h.wait(State::Down).await;
+        let down = Instant::now();
         assert_eq!(
             d.error.unwrap().kind(),
             &ErrorKind::NoAssignment,
             "{mode:?}"
         );
-        // It retries, after the backoff.
+        // It retries, after the backoff, on the same path: a session that
+        // was admitted but assigned nothing never falls back to HTTP/2.
         let p = &h.provider;
         until("a retry", || p.requests().len() >= 2).await;
         let r = h.provider.requests();
-        assert!(r[1].at - r[0].at >= Duration::from_millis(600), "{mode:?}");
+        assert_eq!(
+            (r[0].transport, r[1].transport),
+            (transport, transport),
+            "{mode:?}"
+        );
+        assert!(r[1].at >= down + Duration::from_millis(350), "{mode:?}");
         h.provider.set_opening(true, true);
-        h.wait(State::Up).await;
+        let up = h.wait(State::Up).await;
+        assert_eq!(up.path.unwrap().transport, transport, "{mode:?}");
+        assert!(
+            h.provider.admitted().iter().all(|t| *t == transport),
+            "{mode:?}: {:?}",
+            h.provider.admitted()
+        );
         h.stop().await;
     }
+}
+
+// A move whose new session assigns nothing fails, and the old session,
+// still up, carries on.
+#[tokio::test]
+async fn masque_27_a_move_without_an_assignment_keeps_the_old_session() {
+    let (mut h, fb) = on_fallback(|_| {}, H3Mode::Normal).await;
+    // HTTP/3 sessions from now on assign nothing, and admitting one leaves
+    // the HTTP/2 session up.
+    h.provider.set_opening(false, false);
+    h.provider.set_keep_previous(true);
+    let p = &h.provider;
+    until("a move back", || transports(p).contains(&Transport::H3)).await;
+    // The assignment wait is 1s, and the next move comes at least 1s after
+    // the first one fails.
+    let evs = events_for(&mut h, Duration::from_millis(1200)).await;
+    // Refuse later moves, so none can take the open session from HTTP/2.
+    h.provider.set_h3(H3Mode::Refuse(503));
+    assert!(
+        evs.iter().all(|e| e.state == State::Fallback),
+        "{:?}",
+        evs.iter().map(|e| e.state).collect::<Vec<_>>()
+    );
+    assert_eq!(h.client.state(), State::Fallback);
+    assert_eq!(h.client.stats().reconnects, 0);
+    assert_eq!(h.provider.admitted()[..2], [Transport::H2, Transport::H3]);
+    // The HTTP/2 session still forwards both ways, on the same network.
+    assert_eq!(h.client.network(), fb.network);
+    let sent = h.send(DST, 100, 64).await;
+    assert_eq!(&h.recv().await[8..24], &sent[24..40]);
+    h.stop().await;
 }
 
 #[tokio::test]
@@ -809,8 +861,16 @@ async fn masque_20_new_routes_reported_without_reconnect() {
 
 #[tokio::test]
 async fn masque_21_new_assignment_changes_address_and_none_reconnects() {
-    for mode in BOTH {
-        let mut h = Harness::new(mode).await;
+    for (mode, transport) in MODES {
+        let p = provider().await;
+        let cfg = masque_config(&p, mode);
+        let cred = Arc::new(Static::new(p.token()).unwrap());
+        let mut h = Harness::with_backoff(
+            p,
+            cfg,
+            cred,
+            Backoff::new(Duration::from_millis(400), Duration::from_millis(400)),
+        );
         h.wait(State::Up).await;
         h.provider.assign(Some(net(PREFIX_2)));
         let e = h.wait(State::Up).await;
@@ -826,11 +886,22 @@ async fn masque_21_new_assignment_changes_address_and_none_reconnects() {
         h.tx.send(p).await.unwrap();
         h.recv().await;
         assert_eq!(h.provider.admitted().len(), 1);
-        // An assignment with no IPv6 prefix ends the session.
+        // An assignment with no IPv6 prefix ends the session with
+        // NoAssignment, and the client reconnects on the same path after
+        // the backoff.
         h.provider.assign(None);
-        h.wait(State::Down).await;
-        h.wait(State::Up).await;
-        assert_eq!(h.provider.admitted().len(), 2);
+        let d = h.wait(State::Down).await;
+        let down = Instant::now();
+        assert_eq!(
+            d.error.unwrap().kind(),
+            &ErrorKind::NoAssignment,
+            "{mode:?}"
+        );
+        let up = h.wait(State::Up).await;
+        assert_eq!(up.path.unwrap().transport, transport, "{mode:?}");
+        assert_eq!(h.provider.admitted(), vec![transport; 2], "{mode:?}");
+        let r = h.provider.requests();
+        assert!(r[1].at >= down + Duration::from_millis(350), "{mode:?}");
         h.stop().await;
     }
 }
@@ -891,7 +962,7 @@ async fn masque_24_no_sdk_version_is_admitted() {
 async fn masque_25_refused_contract_version_is_incompatible() {
     for mode in [HttpMode::Auto, HttpMode::H2] {
         let p = TestProvider::start(ProviderOptions {
-            contract_versions: vec!["0.1".into(), "0.3".into()],
+            contract_versions: vec!["0.1".into(), "0.4".into()],
             ..Default::default()
         })
         .await
@@ -901,7 +972,7 @@ async fn masque_25_refused_contract_version_is_incompatible() {
         let mut h = Harness::with(p, cfg, cred);
         let e = h.wait(State::Incompatible).await;
         let want = ErrorKind::IncompatibleContract {
-            supported: vec!["0.1".into(), "0.3".into()],
+            supported: vec!["0.1".into(), "0.4".into()],
         };
         assert_eq!(e.error.unwrap().kind(), &want);
         assert_eq!(h.result().await.unwrap_err().kind(), &want);

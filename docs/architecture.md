@@ -5,7 +5,7 @@
 - a Rust library, `datum-connect`, for Rust applications;
 - a C library, `libdatum_connect` with the header `datum_connect.h`, built from the same code, for every other language. Node.js, Python, Swift, Kotlin and Go load it through their foreign function interfaces.
 
-Its behavior is defined by the [SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.2, and the [Datum Connect SDK enhancement](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/README.md). The contract is normative: where this document and the contract disagree, the contract wins and this document changes. This document covers how the SDK meets the contract, not what the contract requires. It repeats contract text only where a design choice depends on it.
+Its behavior is defined by the [SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.3, and the [Datum Connect SDK enhancement](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/README.md). The contract is normative: where this document and the contract disagree, the contract wins and this document changes. This document covers how the SDK meets the contract, not what the contract requires. It repeats contract text only where a design choice depends on it.
 
 ## Contents
 
@@ -27,7 +27,7 @@ Its behavior is defined by the [SDK contract](https://github.com/datum-cloud/enh
 
 ## Scope
 
-In scope, all from contract version 0.2:
+In scope, all from contract version 0.3:
 
 | Contract part                                                                                                                              | Where it lives                                                     |
 | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
@@ -38,7 +38,7 @@ In scope, all from contract version 0.2:
 | Devices: TUN, file descriptor, packet I/O                                                                                                  | `datum-connect`: `device`                                          |
 | Applying the network (optional)                                                                                                            | `datum-connect`: `netconfig`, Linux only                           |
 | Logging                                                                                                                                    | `datum-connect` through `tracing`; a log callback in the C library |
-| Conformance: test provider and all 75 scenarios                                                                                            | `datum-connect-conformance`                                        |
+| Conformance: test provider and all 83 scenarios                                                                                            | `datum-connect-conformance`                                        |
 | A C ABI usable from other languages                                                                                                        | `datum-connect-ffi`                                                |
 
 Out of scope, as in the contract: tunnel protocols other than MASQUE, IPv4 inside the tunnel, DNS servers assigned by the provider, and a connection profile fetched from Datum's API. Also out of scope: the userspace device mode, until the contract defines it (see [Open questions](#open-questions)), and published language packages (an npm or PyPI package). The C library is the deliverable. The repository proves that Python and Node.js can use it with smoke tests, not with maintained bindings.
@@ -72,7 +72,7 @@ connect-rust/
 │   ├── src/                      extern "C" functions, handles, error mapping
 │   ├── cbindgen.toml
 │   ├── include/datum_connect.h   generated, checked in, diffed in CI
-│   └── tests/                    C, Python (ctypes) and Node.js (koffi) smoke tests; archive/, a CMake consumer of a release archive
+│   └── tests/                    C, Python (ctypes) and Node.js (koffi) smoke tests; archive/, a CMake consumer of a release archive or the installed packages
 ├── datum-connect-conformance/    test provider (library and binary) and the contract's scenarios
 │   ├── contract.md               the SDK contract at the pinned revision
 │   ├── src/contract.rs           the pin, the scenarios and the blocked list
@@ -80,6 +80,7 @@ connect-rust/
 │   ├── src/bin/testprovider.rs   the provider as a process, for the FFI smoke tests
 │   ├── src/bin/conformance-report.rs  the per-scenario report from cargo test output
 │   └── tests/                    one test per scenario ID, plus the coverage check
+├── packaging/                    nFPM configs and scripts that build and test the .deb and .rpm packages
 └── fuzz/                         cargo-fuzz targets, outside the workspace
     ├── fuzz_targets/             capsules, network, packet_filter, refusal, grant
     └── seeds/<target>/           committed seed inputs
@@ -103,7 +104,7 @@ The names follow the contract's object model in Rust spelling. The signatures be
 ### Client
 
 ```rust
-pub const CONTRACT_VERSION: &str = "0.2";
+pub const CONTRACT_VERSION: &str = "0.3";
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[non_exhaustive]
@@ -214,8 +215,13 @@ pub struct BearerToken(/* Zeroizing<String> */);   // Debug and Display print "[
 
 pub trait CredentialSource: Send + Sync {
     fn credential(&self) -> BoxFuture<'_, Result<BearerToken, Error>>;
+    // Defaults: credential(), and None.
+    fn credential_for<'a>(&'a self, target: &'a Target) -> BoxFuture<'a, Result<BearerToken, Error>>;
+    fn connector_key(&self) -> Option<&ConnectorKey>;
 }
 ```
+
+The client asks for every credential through `credential_for`, with a `Target` holding the authority's host (lowercase, without a port) and the VPC from its configuration. Every source but the Connector key ignores it.
 
 The sources the contract requires:
 
@@ -227,10 +233,43 @@ The sources the contract requires:
 | Callback    | `credential::Callback::new(\|\| async { ... })`                    |
 | Grant       | `credential::GrantSource::file(path)` and `GrantSource::env(name)` |
 
+The SDK also has a Connector-key source, `credential::ConnectorKey::new(seed, key_id, vpc)`, which contract version 0.3 adds (see [Connector keys](#connector-keys)).
+
 - `credential::read_grant(text) -> Result<Grant, Error>` parses a grant into `Grant { credential, vpc: Option<String> }`, and `GrantSource::grant()` reads and parses its file or variable, which exposes the grant's VPC to the application (CRED-06). Text that doesn't start with `{` is a bare credential.
 - An empty token is an error from every source (CRED-03). `BearerToken::new` rejects it, and a token with control characters, so no source can return one.
 - A source that fails is a transient failure, whatever error kind it returns: the client reports `down` and retries with backoff.
 - Tokens compare by value in constant time (CRED-01). The client compares the refetched token with the refused one to choose between "try at once" and "revoked".
+
+### Connector keys
+
+A Connector key is an Ed25519 key pair that the platform authorizes for one VPC. Instead of fetching a token someone else issued, the client signs a short-lived token with the private key for every attempt, in the `dck1` format of Galactic's MASQUE authority ([Authorized keys](https://github.com/datum-cloud/galactic/blob/809909c3e84e7486467d13b90c5f3ad22061aad2/docs/edge/masque-authority.md#authorized-keys)).
+
+```rust
+pub const DEFAULT_PROPAGATION: Duration = Duration::from_secs(30);
+
+impl ConnectorKey {
+    pub fn new(seed: &[u8], key_id: &str, vpc: impl Into<String>) -> Result<ConnectorKey, Error>;
+    pub fn with_propagation(self, propagation: Duration) -> ConnectorKey;
+}
+```
+
+- **Inputs.** `seed` is the key's 32-byte Ed25519 seed (RFC 8032), `key_id` the lowercase hex of its public key, and `vpc` the VPC the key is authorized for. `new` fails with `InvalidConfig` for a seed that is not 32 bytes or a key ID that is not the seed's public key. `Client::new` fails with `InvalidConfig` when the source's VPC is not the configured one, when the authority's host is an IP address, or when the propagation deadline is zero.
+- **Tokens.** Each attempt signs a new token: `key` is the key ID, `vpc` the source's VPC, `aud` the host of the configured authority (never the endpoint or the server name), `iat` the current time, `exp` 300 seconds later, and `nonce` 16 bytes from the OS's random generator, in unpadded base64url. The payload's members are written in the order `key`, `vpc`, `aud`, `iat`, `exp`, `nonce`, with no whitespace, so a token signed with Galactic's test-vector inputs matches its test vector byte for byte; a unit test and a conformance test check this. Signing uses `ring`, the crate that is already the TLS provider.
+- **Secrets.** The seed is held in a `Zeroizing` buffer and wiped when the source is dropped. `Debug` prints the key ID and the VPC only. A token is a `BearerToken`, so it is redacted like any other, and the redaction test runs a Connector key too.
+- **Propagation.** `with_propagation` sets how long a 401 is retried before the key counts as revoked, 30 seconds by default.
+
+#### Refusals of a Connector key
+
+The refetch-once rule (CORE-07 to CORE-11) doesn't fit a key: every token is new, so CORE-09 never fires, and Galactic's authority answers 401 for a key it hasn't synced yet. It syncs authorized keys every 2 seconds (`authorizedKeyInterval` in its `cmd/masque-authority/main.go`), and the default deadline of 30 seconds is 15 times that. The refusal carries its HTTP status (`Error::http_status`), so the run loop tells the two apart:
+
+| Refusal                                    | Client                                                                                     |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| 401 before the tunnel came up, before the deadline | `down` with `CredentialRefused`, wait, try again with a new token                  |
+| 401 before the tunnel came up, at or after the deadline | `revoked`, and the run ends with `Revoked`                                    |
+| 403, on the attempt's session or a move's new session | `revoked` at once                                                               |
+| 401 after the tunnel came up, on a move's new session | `down` and the backoff, as for every source                                     |
+
+The deadline opens at the first 401 since the run started or a tunnel last came up, `propagation` later, and a tunnel coming up closes it. The waits are 1, 2, 4 and 8 seconds, then 8, each cut so it never ends after the deadline, so the last try is at the deadline: with the default, about 1, 3, 7, 15, 23 and 30 seconds after the first 401. Other failures and network changes don't move the deadline. A network change during a wait reconnects at once, as during any backoff wait. Every other source keeps the refetch-once rule.
 
 ### Devices
 
@@ -322,7 +361,7 @@ Both transports try every address the endpoint resolves to, in order, within the
 
 ### The request
 
-One function builds the request for both transports, so the header set can't drift between them. It sets `:method CONNECT`, `:protocol connect-ip`, `:scheme https`, `:authority`, `:path /.well-known/masque/ip/*/*/`, `capsule-protocol: ?1`, `authorization: Bearer …`, `galactic-vpc`, `galactic-contract-version: 0.2`, `galactic-client-id` and `galactic-sdk-version`. The client ID is 16 random bytes in unpadded base64url, made once when the client is created (`Config::resolve`, which `Client::new` calls once) and sent on every session, so the provider can tell this client's new session from another client's. The `authorization` value is a `HeaderValue` marked sensitive, so `http` and `h2` leave it out of their `Debug` output and HPACK never indexes it.
+One function builds the request for both transports, so the header set can't drift between them. It sets `:method CONNECT`, `:protocol connect-ip`, `:scheme https`, `:authority`, `:path /.well-known/masque/ip/*/*/`, `capsule-protocol: ?1`, `authorization: Bearer …`, `galactic-vpc`, `galactic-contract-version: 0.3`, `galactic-client-id` and `galactic-sdk-version`. The client ID is 16 random bytes in unpadded base64url, made once when the client is created (`Config::resolve`, which `Client::new` calls once) and sent on every session, so the provider can tell this client's new session from another client's. The `authorization` value is a `HeaderValue` marked sensitive, so `http` and `h2` leave it out of their `Debug` output and HPACK never indexes it.
 
 ### Refusals
 
@@ -330,7 +369,7 @@ The response status maps to the contract's errors in one function, `refusal(stat
 
 | Response                              | Error                                | Other transport |
 | ------------------------------------- | ------------------------------------ | --------------- |
-| 401, 403                              | `CredentialRefused`                  | no              |
+| 401, 403                              | `CredentialRefused`, with the status | no              |
 | 400 with `galactic-contract-versions` | `IncompatibleContract { supported }` | no              |
 | 400 without it, 404, 421              | `ProviderStatus { status }`          | no              |
 | 503 over HTTP/3                       | `ProviderStatus { 503 }`             | yes             |
@@ -343,15 +382,15 @@ The capsule codec is written in this crate, not taken from a dependency. It is a
 - Capsule length is capped at 64 KiB. A longer one is malformed, and a malformed capsule ends the session (MASQUE-18). Other types, `ADDRESS_REQUEST` (0x02) among them, are skipped.
 - A `ROUTE_ADVERTISEMENT` must follow RFC 9484, section 4.7.3: each range starts at or before its end, and the ranges are ordered by IP version, then by IP protocol, then by address, with each ending strictly before the next starts. Ranges that are reversed, out of order or overlapping make the capsule malformed, which ends the session. So does an advertisement whose IPv6 ranges split into more than 4096 prefixes (`MAX_ROUTES`). The client sets no limit on the number of ranges: the 64 KiB capsule limit holds at most 1927 IPv6 ranges or 6553 IPv4 ones. `MAX_ROUTES` is above 1927, so every advertisement that fits in a capsule and whose IPv6 ranges are each one prefix is accepted. Only unaligned ranges, each of which can split into up to 254 prefixes, can reach it. The contract sets no limit on the prefixes, so a provider must keep its advertisements under this one.
 - `masque::assign::build(prefix, ranges)` is a pure function. The prefix is the first IPv6 one in the assignment; IPv4 ones are ignored. The address is the prefix's first address plus one (the prefix's own address for a /128), and the MTU is 1280. Each IPv6 range is split into the smallest exact covering set of prefixes, the IP protocol is dropped, and a prefix inside another is merged into it (MASQUE-19). The unit tests include the contract's worked example.
-- The session waits up to 10 s for an IPv6 assignment (`NoAssignment`) and 2 s for routes. A network without routes is valid. A session that ends during either wait never comes up: the dial fails with the session's own end reason, so a reason 1 or 2 has its usual effect, during a move as well.
-- After `up`, the capsule reader keeps running. A new assignment or route advertisement goes through `assign::build` again. If the result differs, the session publishes it through a `watch` channel: the client re-emits its current state with the new network, and the packet filter switches to it at once (MASQUE-20, MASQUE-21). An update with no IPv6 prefix ends the session.
+- The session waits up to 10 s for an IPv6 assignment and 2 s for routes. A network without routes is valid. An admitted session with no IPv6 prefix by the deadline ends the attempt with `NoAssignment`, which the client retries with backoff. It never falls back to HTTP/2, since HTTP/3 itself worked (MASQUE-27). A session that ends during either wait never comes up: the dial fails with the session's own end reason, so a reason 1 or 2 has its usual effect, during a move as well.
+- After `up`, the capsule reader keeps running. A new assignment or route advertisement goes through `assign::build` again. If the result differs, the session publishes it through a `watch` channel: the client re-emits its current state with the new network, and the packet filter switches to it at once (MASQUE-20, MASQUE-21). An update with no IPv6 prefix ends the session with `NoAssignment`, and the client reconnects after the backoff.
 
 ### Packets
 
 The send path applies the contract's rules in order, each as a pure function on the packet bytes, tested alone and through both transports:
 
 1. Not IPv6, or the source is outside the prefix → `dropped` (MASQUE-17).
-2. The destination is outside every route → `dropped` (MASQUE-22). Routes are a `Vec<Ipv6Net>`, sorted by address with no overlaps, so a binary search finds the one route that can hold the destination: about 12 steps at the `MAX_ROUTES` limit of 4096.
+2. The destination is outside every route → `dropped` (MASQUE-22). Routes are a `Vec<Ipv6Net>`, sorted by address with no overlaps, so a binary search finds the one route that can hold the destination: about 12 steps at the `MAX_ROUTES` limit of 4096. The first drop toward a destination logs one info line naming it; later drops toward it log at debug, at most one line every 10 s across all destinations, with the count of drops left unlogged. The forward loop remembers the last 256 destinations it logged, so a flood of distinct destinations can't grow memory, and a forgotten one logs at info again.
 3. Hop limit ≤ 1 → dropped. Otherwise it is decremented in the outgoing copy (MASQUE-15).
 4. Too big for the path → an ICMPv6 Packet Too Big reporting MTU 1280, quoting as much of the packet as fits, with a correct checksum, written back to the device (MASQUE-16). Over HTTP/3, "too big" means larger than `quinn::Connection::max_datagram_size()` minus the quarter stream ID and context ID. Over HTTP/2 it means larger than 1500 bytes, the provider's limit.
 
@@ -380,7 +419,7 @@ attempt (Auto):
                                other failure ─► stay on h2, double the wait
 ```
 
-The move swaps the session the tunnel's forwarding loop sends through. One loop reads the device for both sessions, so no packet is read twice or lost on the client side. A packet still waiting on the HTTP/2 session goes over the new one instead. The provider ends the HTTP/2 session once it admits HTTP/3. The provider ends the HTTP/2 session with a `SESSION_END` of reason 3 as it admits the new one. However the old session ends during a move (reason 3, reason 0, an unknown reason, no `SESSION_END`, or a reset), the move goes on, except with reason 1, which ends the run with `Replaced`, or reason 2, which abandons the move and is handled as reason 2 is anywhere (SESSION-01, SESSION-10, SESSION-11). If the old session has ended and the HTTP/3 session doesn't follow within a 5 s handoff grace, or the move fails, the tunnel ends and the client reconnects with backoff (SESSION-05, MASQUE-11, MASQUE-12). A move's new session that is refused, assigns no prefix or ends otherwise only fails the move and keeps the old session (SESSION-12). Three things end the tunnel instead: the new session refused with 401 or 403, the new session ending with reason 2 (SESSION-13), and the new session ending with reason 1.
+The move swaps the session the tunnel's forwarding loop sends through. One loop reads the device for both sessions, so no packet is read twice or lost on the client side. A packet still waiting on the HTTP/2 session goes over the new one instead. The provider ends the HTTP/2 session once it admits HTTP/3. The provider ends the HTTP/2 session with a `SESSION_END` of reason 3 as it admits the new one. However the old session ends during a move (reason 3, reason 0, an unknown reason, no `SESSION_END`, or a reset), the move goes on, except with reason 1, which ends the run with `Replaced`, or reason 2, which abandons the move and is handled as reason 2 is anywhere (SESSION-01, SESSION-10, SESSION-11). If the old session has ended and the HTTP/3 session doesn't follow within a 5 s handoff grace, or the move fails, the tunnel ends and the client reconnects with backoff (SESSION-05, MASQUE-11, MASQUE-12). A move's new session that is refused, assigns no prefix or ends otherwise only fails the move and keeps the old session if it is still up (SESSION-12, MASQUE-27). Three things end the tunnel instead: the new session refused with 401 or 403, the new session ending with reason 2 (SESSION-13), and the new session ending with reason 1.
 
 ### Ending a session
 
@@ -455,7 +494,7 @@ datum_connect_config_set_vpc(cfg, "tenant-ns/vpc", 13);
 datum_connect_config_set_root_ca_pem(cfg, pem, pem_len);   // optional
 
 datum_connect_credential_source *cred;
-datum_connect_credential_grant_file(path, path_len, &cred);  // or _static, _file, _env, _grant_env, _callback
+datum_connect_credential_grant_file(path, path_len, &cred);  // or _static, _file, _env, _grant_env, _callback, _connector_key
 
 datum_connect_client *client;
 datum_connect_client_new(cfg, cred, &client);              // DATUM_CONNECT_ERR_INVALID_CONFIG on bad config
@@ -500,6 +539,8 @@ datum_connect_status datum_connect_credential_request_fail(datum_connect_credent
 
 The library calls the function when it needs a credential, on a library thread. The application answers exactly once, from any thread, then or later. JavaScript and Python async code can therefore fetch a token without blocking the library. Answering frees the request. A request the client no longer needs (it stopped) can still be answered: the answer is then a no-op that only frees it. An application must answer every request, or it leaks. A reply with an empty or malformed token answers the request with an error and returns `DATUM_CONNECT_ERR_INVALID_ARGUMENT`.
 
+`datum_connect_credential_connector_key(seed, seed_len, key_id, key_id_len, vpc, vpc_len, propagation_ms, &source)` makes a Connector-key source. The library copies the seed. `DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS` is the default propagation, 30000. A bad seed or key ID gives `DATUM_CONNECT_ERR_INVALID_CONFIG` at once; a VPC that is not the configuration's, an IP-address authority or a propagation of 0 gives it from `datum_connect_client_new`.
+
 `datum_connect_grant_file_vpc(path, len, buf, buf_len, &needed)` reads the gVPC a grant file names, so an application can configure the client from the grant alone. A grant that names none, as a bare token doesn't, gives `DATUM_CONNECT_ERR_NOT_FOUND`.
 
 ### Packet I/O devices
@@ -524,7 +565,7 @@ typedef void (*datum_connect_log_fn)(void *user_data, uint32_t level,
 
 `target` and `message` are not NUL-terminated, so a binding must take them as a pointer and a length: in ctypes, `POINTER(c_char)` and never `c_char_p`. The callback runs on whichever thread logged the record, a library thread or the application's own inside a library call, and may run on several at once. Replacing or clearing it waits for the calls in progress on other threads to return, except when the call comes from inside a log callback.
 
-`datum_connect_contract_version()` returns `"0.2"` and `datum_connect_sdk_version()` returns the crate version, both as static strings. `datum_connect_abi_version()` returns the ABI number the library was built with, which the header has as `DATUM_CONNECT_ABI_VERSION`. Adding functions keeps it; changing or removing one increments it, and with it the number in the Linux SONAME.
+`datum_connect_contract_version()` returns `"0.3"` and `datum_connect_sdk_version()` returns the crate version, both as static strings. `datum_connect_abi_version()` returns the ABI number the library was built with, which the header has as `DATUM_CONNECT_ABI_VERSION`. Adding functions keeps it; changing or removing one increments it, and with it the number in the Linux SONAME.
 
 ### Using it from Python and Node.js
 
@@ -547,11 +588,13 @@ Language packages (`pyo3`/`maturin`, `napi-rs`) are a separate decision. They wo
 
 ### The test provider
 
-`datum-connect-conformance` provides `TestProvider`. It serves CONNECT-IP over HTTP/3 (quinn and h3 servers with extended CONNECT and datagrams) and HTTP/2 (`h2` server with `enable_connect_protocol`) on the same localhost port, with a generated self-signed certificate. A handle controls it between steps, covering every ability the contract's Conformance section lists:
+`datum-connect-conformance` provides `TestProvider`. It serves CONNECT-IP over HTTP/3 (quinn and h3 servers with extended CONNECT and datagrams) and HTTP/2 (`h2` server with `enable_connect_protocol`) on the same localhost port, with a generated self-signed certificate. To find a port free for both UDP and TCP, it lets one protocol pick a port and binds the other to it, taking turns at which protocol picks and holding each refused port until it finds a pair, since Windows refuses ports in its reserved ranges. A handle controls it between steps, covering every ability the contract's Conformance section lists:
 
 | Ability                                                       | Handle method                                                                                              |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | Accept a token and VPC, refuse others                         | `ProviderOptions { token, vpc }`; 401 without a token, 403 for a wrong token or VPC                        |
+| Accept Connector-key tokens as Galactic's authority checks them | `authorize_key(Some(AuthorizedKey { public_key, vpc }))`; 401 for a malformed, unknown, badly signed, expired or misaddressed token, 403 for a key authorized for another VPC. `RequestRecord::key_claims` has each checked token's claims |
+| Refuse a known key with 401 until a time, as for a key not synced yet | `key_unknown_until(Some(instant))`                                                                          |
 | Assign a prefix and advertise routes; change them mid-session | `ProviderOptions { prefix, routes }`, `assign(prefix)`, `advertise(routes)`                                |
 | Answer packets                                                | `set_handler(handler)`, an echo by default; `inject(packet)` sends one unasked                             |
 | Leave HTTP/3 unanswered or refuse it                          | `set_h3(H3Mode::Unanswered \| Refuse(status) \| Normal)`                                                   |
@@ -584,9 +627,9 @@ The `testprovider` binary wraps it with a small control protocol over stdin (one
 
 Every contract scenario has a Rust test named after its ID (`core_07_refused_credential_refetched_once_and_tried_at_once`). Scenarios run against the test provider, with time-dependent values shortened through the `test-hooks` feature (stable window, assignment wait, handoff grace) or through public config (`Backoff`, `h3_retry`). Tests never sleep to wait for a state. They wait on events with a deadline.
 
-`contract.md` and `transports/masque.md` are copies of the contract and its MASQUE transport document at the enhancements commit that `src/contract.rs` pins (`REVISION`), and their Conformance sections are where the 75 scenario IDs of contract version 0.2 come from: CORE, CRED, SESSION and DEV in the contract, MASQUE in the transport document. `tests/coverage.rs` is the gate. It fails if an ID has no test that runs, if a function named after an ID is not a real test (it has no `#[test]` or `#[tokio::test]`), if a test names an ID that the contract doesn't have, or if the copy's contract version isn't `CONTRACT_VERSION`. An ignored test counts only for an ID listed in `contract::BLOCKED`, and such a scenario is reported as blocked, never as passed. To move to a new contract revision, replace the copy, update `REVISION` (and `CONTRACT_VERSION` when the version changes), and add or rename the tests of the scenarios that changed. The suite is what lets a release claim a contract version.
+`contract.md` and `transports/masque.md` are copies of the contract and its MASQUE transport document at the enhancements commit that `src/contract.rs` pins (`REVISION`), and their Conformance sections are where the 83 scenario IDs of contract version 0.3 come from: CORE, CRED, SESSION and DEV in the contract, MASQUE in the transport document. `tests/coverage.rs` is the gate. It fails if an ID has no test that runs, if a function named after an ID is not a real test (it has no `#[test]` or `#[tokio::test]`), if a test names an ID that the contract doesn't have, or if the copy's contract version isn't `CONTRACT_VERSION`. An ignored test counts only for an ID listed in `contract::BLOCKED`, and such a scenario is reported as blocked, never as passed. To move to a new contract revision, replace the copy, update `REVISION` (and `CONTRACT_VERSION` when the version changes), and add or rename the tests of the scenarios that changed. The suite is what lets a release claim a contract version.
 
-No scenario is blocked: version 0.2 defines the `SESSION_END` capsule, so CORE-12 (`Replaced`) runs end to end, against a provider that ends the session with reason 1 and against a second client that takes over the connector. `contract::BLOCKED` is empty, and stays as the place to list a scenario that can't run yet.
+No scenario is blocked: since version 0.2 the contract defines the `SESSION_END` capsule, so CORE-12 (`Replaced`) runs end to end, against a provider that ends the session with reason 1 and against a second client that takes over the connector. `contract::BLOCKED` is empty, and stays as the place to list a scenario that can't run yet.
 
 `task conformance` runs the suite and writes each scenario's result, with the tests behind it, to `conformance-report.md`. It fails when any test fails or a scenario that isn't blocked has no test that ran and passed. `task conformance:contract` checks that `contract.md` is the upstream document at `REVISION`. The Conformance workflow (`.github/workflows/conformance.yaml`) runs both on every pull request and push to `main`, puts the report in the run's summary, and uploads it with the raw `cargo test` output.
 
@@ -626,9 +669,11 @@ The release workflow runs by hand for an existing tag and draft release. The tag
 - builds the musl Linux archives in an Alpine 3.23 chroot (`jirutka/setup-alpine`) on a runner of the same architecture, so the shared library links against musl and Alpine's `libgcc_s` rather than the runner's glibc. Rust's musl targets link the C runtime statically by default, which rules out a shared library, so these builds set `-C target-feature=-crt-static`. The chroot runs steps with BusyBox sh, so the build job's scripts keep to POSIX sh;
 - packs the shared and static libraries, the header, `LICENSE` and `NOTICE` per target, with the Linux shared library under its SONAME and `libdatum_connect.so` as a link to it. It adds `lib/datum_connect-static-libs.txt`, the system libraries the static library needs as rustc reports them (`--print native-static-libs`) for that target, on one line of linker arguments in the form of a pkg-config `Libs.private` field;
 - unpacks each archive and builds a C program against it with CMake (`datum-connect-ffi/tests/archive`), once with the shared library and once with the static one. The program takes every SDK input from the unpacked archive, including the system libraries in `lib/datum_connect-static-libs.txt`, and fails if that file is missing or empty;
-- checks that the tag still points to the build commit, attests the archives and attaches them and their SHA-256 checksums (`libdatum_connect-<tag>-SHA256SUMS`) to the draft. The maintainer publishes the draft once the assets are ready.
+- packages the two glibc Linux archives, without building the library again, as `.deb` and `.rpm` packages with [nFPM](https://nfpm.goreleaser.com/) (`packaging/build.sh`). The workflow pins nFPM by version only and checks the download against the release's `checksums.txt`, whose Sigstore signature must come from nFPM's release workflow at that version's tag, so a Renovate update of the version needs no other change. Each architecture gets a runtime package, which installs only `libdatum_connect.so.<ABI version>` and carries the ABI version in its name (`libdatum-connect2`, `libdatum_connect2`), and a development package (`libdatum-connect-dev`, `libdatum_connect-devel`), which installs the `libdatum_connect.so` link, the static library, the header and `datum_connect.pc`, and depends on the runtime package of exactly its version. The runtime `.deb` carries a `shlibs` control file, `libdatum_connect <ABI version> libdatum-connect<ABI version> (>= <version>)`, so `dpkg-shlibdeps` gives a Debian package that links the library its dependency. nFPM writes no `shlibs` file and takes no other control files, so `packaging/build.sh` adds it to the control archive after nFPM builds the package and leaves the data archive as it is. The `.pc` file's `Libs.private` is the archive's `lib/datum_connect-static-libs.txt`. Both packages carry `LICENSE` and `NOTICE` under `/usr/share/doc/<package>`. The package version is the crate version, with a pre-release such as `0.2.0-rc.1` written `0.2.0~rc.1` and a pull request's build written `0.1.0~preview`, so both sort below the release. The packages are not signed, so a later job can sign them and publish apt and dnf repositories without changing how they are built;
+- installs the packages in `debian:12`, `ubuntu:22.04` and `fedora:latest` containers on x86_64 and arm64 runners (`packaging/test.sh`). It checks each package's file list, that the development package refuses to install without the runtime package, the Debian runtime package's `shlibs` file, builds `datum-connect-ffi/tests/archive` through pkg-config and runs it, checks on Debian and Ubuntu that `dpkg-shlibdeps` makes the shared-library build depend on the runtime package, then removes the packages and checks they leave no file behind;
+- checks that the tag still points to the build commit, attests the archives and packages and attaches them and their SHA-256 checksums (`libdatum_connect-<tag>-SHA256SUMS`) to the draft. The maintainer publishes the draft once the assets are ready.
 
-On a pull request that touches the library or the workflow, it builds and tests the archives and publishes nothing.
+On a pull request that touches the library, the packaging or the workflow, it builds and tests the archives and packages and publishes nothing.
 
 The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to iOS and Android without CMake or a C toolchain for the target.
 
@@ -645,7 +690,8 @@ The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to
 | `ipnet`                                                            | IPv6 prefixes                                |                                                                                                                                        |
 | `tun-rs`                                                           | TUN and descriptor devices                   | feature `tun`                                                                                                                          |
 | `rtnetlink`, `futures-util`                                        | Linux network configuration                  | feature `netconfig`                                                                                                                    |
-| `serde`, `serde_json`                                              | grant parsing                                |                                                                                                                                        |
+| `serde`, `serde_json`                                              | grant parsing, Connector-key payloads        |                                                                                                                                        |
+| `ring`                                                             | Ed25519 for Connector-key tokens             | already in the tree as the TLS provider                                                                                                |
 | `zeroize`, `subtle`                                                | wiping credentials, constant-time comparison |                                                                                                                                        |
 | `tracing`                                                          | logging                                      |                                                                                                                                        |
 | `tokio-util`                                                       | `CancellationToken`                          |                                                                                                                                        |
@@ -655,7 +701,8 @@ Each dependency is checked for maintenance and license when it is added, and pin
 
 - Licenses: Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0 and Zlib. Anything else fails the check.
 - Bans: `aws-lc-rs`, `aws-lc-sys` and `openssl-sys`, because the TLS provider is `ring`; and wildcard version requirements.
-- Sources: crates.io, and the `h3` repository for the pinned commit. Yanked crates fail the check.
+- Sources: crates.io only. A crate from any other registry or from a Git repository fails the check. `h3` and `h3-quinn` are path dependencies on the patched copies in `third_party/hyperium-h3/`.
+- Advisories: a crate with a RustSec advisory fails the check, and so does a yanked crate.
 
 `NOTICE` lists the third-party crates the C library includes, with their licenses. `cargo-about` generates it, and CI fails when it is stale.
 
@@ -686,4 +733,4 @@ These come from the contract, wait on something outside this repository, or are 
 3. **Backoff jitter.** The contract defines exponential growth without jitter. Without it, clients cut off together reconnect in step after a provider outage. Adding jitter is a contract change, proposed separately, and not done here unilaterally.
 4. **HTTP/2 packet limit.** The 1500-byte limit is not in the contract yet. It should be confirmed against the provider and written into the contract's Packets section.
 5. **Android trust store.** `rustls-platform-verifier` must be initialized from the app's JVM on Android, and the C library doesn't expose that initialization. Until it does, an Android caller sets `datum_connect_config_set_root_ca_pem`.
-6. **Publishing the crates.** `h3` is a git dependency until a release carries CONNECT-IP support, and crates.io rejects git dependencies, so the crates are `publish = false` and applications use a checkout.
+6. **Publishing the crates.** The workspace takes `h3` and `h3-quinn` as path dependencies on the copies checked in under `third_party/hyperium-h3/`: hyperium/h3 at a pinned revision, with local patches (see `UPSTREAM.md` there). The copies keep the version numbers of the crates.io releases, so a published `datum-connect` would build against the unpatched upstream crates. Until the patches are upstream and released, every crate is `publish = false`. Rust applications use a Git dependency on a commit or release tag, which also fetches the checked-in copies, and the release archives carry only the C library.

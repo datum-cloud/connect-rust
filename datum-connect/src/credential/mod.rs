@@ -7,9 +7,12 @@
 //! The client asks its [`CredentialSource`] for a credential on every
 //! connection attempt, and once more after the provider refuses one, so a
 //! source that rereads a file or an environment variable picks up a rotated
-//! credential without a restart.
+//! credential without a restart. A [`ConnectorKey`] signs a new token for
+//! every attempt, and for every later dial within one, such as a move back
+//! to HTTP/3, since its tokens expire after [`TOKEN_LIFETIME`].
 
 mod grant;
+mod key;
 
 use std::fmt;
 use std::future::Future;
@@ -23,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::error::Error;
 
 pub use grant::{Grant, GrantSource, read_grant};
+pub use key::{ConnectorKey, DEFAULT_PROPAGATION, SEED_LEN, TOKEN_LIFETIME};
 
 /// A boxed, sendable future, as [`CredentialSource`] returns.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -78,6 +82,36 @@ impl fmt::Display for BearerToken {
     }
 }
 
+/// What a client connects to, from its configuration: the authority's host
+/// and the VPC. A source that signs its tokens, as [`ConnectorKey`] does,
+/// binds each token to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    host: String,
+    vpc: String,
+}
+
+impl Target {
+    /// A target of the authority host `host`, without a port, and the VPC
+    /// `vpc`. The host is kept in lowercase.
+    pub fn new(host: impl Into<String>, vpc: impl Into<String>) -> Self {
+        Self {
+            host: host.into().to_ascii_lowercase(),
+            vpc: vpc.into(),
+        }
+    }
+
+    /// The authority's host, lowercase, without a port.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The VPC, as `namespace/name`.
+    pub fn vpc(&self) -> &str {
+        &self.vpc
+    }
+}
+
 /// Supplies a credential for every connection attempt.
 ///
 /// A source that fails, or returns no credential, counts as a transient
@@ -86,6 +120,25 @@ pub trait CredentialSource: Send + Sync {
     /// Returns the credential to use for the next attempt.
     /// The client reports errors as a generic transient failure.
     fn credential(&self) -> BoxFuture<'_, Result<BearerToken, Error>>;
+
+    /// Returns the credential to use for the next attempt on `target`. The
+    /// client calls this one. By default it ignores the target and calls
+    /// [`CredentialSource::credential`]; a source whose tokens are bound to
+    /// the authority and the VPC, such as [`ConnectorKey`], overrides it.
+    fn credential_for<'a>(
+        &'a self,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<BearerToken, Error>> {
+        let _ = target;
+        self.credential()
+    }
+
+    /// The Connector key this source signs with, if it is one. The client
+    /// checks the key against its configuration, and applies the
+    /// Connector-key refusal rules to it. Other sources return `None`.
+    fn connector_key(&self) -> Option<&ConnectorKey> {
+        None
+    }
 }
 
 /// Always returns the same credential.
@@ -173,6 +226,17 @@ impl CredentialSource for Callback {
 impl<T: CredentialSource + ?Sized> CredentialSource for Arc<T> {
     fn credential(&self) -> BoxFuture<'_, Result<BearerToken, Error>> {
         (**self).credential()
+    }
+
+    fn credential_for<'a>(
+        &'a self,
+        target: &'a Target,
+    ) -> BoxFuture<'a, Result<BearerToken, Error>> {
+        (**self).credential_for(target)
+    }
+
+    fn connector_key(&self) -> Option<&ConnectorKey> {
+        (**self).connector_key()
     }
 }
 

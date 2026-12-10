@@ -32,4 +32,4 @@ The tasks write Cargo's output to `target/`, or to `CARGO_TARGET_DIR` when it is
 2. Create a tag matching the crate version, such as `v0.1.0`, on a commit from `main`.
 3. Create a draft release for that tag.
 4. Run the Release workflow at the tag: `gh workflow run release.yaml --ref v0.1.0 -f tag=v0.1.0`.
-5. Publish the draft once the archives, checksums and attestations are attached.
+5. Publish the draft once the archives, the `.deb` and `.rpm` packages, the checksums and the attestations are attached.

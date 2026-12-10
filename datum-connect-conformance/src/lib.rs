@@ -9,4 +9,6 @@
 pub mod contract;
 pub mod provider;
 
-pub use provider::{H3Mode, ProviderOptions, RequestLog, RequestRecord, TestProvider};
+pub use provider::{
+    AuthorizedKey, H3Mode, KeyClaims, ProviderOptions, RequestLog, RequestRecord, TestProvider,
+};

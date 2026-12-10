@@ -58,6 +58,9 @@ pub struct Error {
     /// The reason of the `SESSION_END` capsule that ended the session, if
     /// that is what this error is.
     session_end: Option<u64>,
+    /// The HTTP status of the provider's refusal of the credential, 401 or
+    /// 403, if that is what this error is.
+    refused_status: Option<u16>,
 }
 
 impl Error {
@@ -68,6 +71,7 @@ impl Error {
             message: message.into(),
             source: None,
             session_end: None,
+            refused_status: None,
         }
     }
 
@@ -85,6 +89,23 @@ impl Error {
     /// The message, without the source chain.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The HTTP status of the provider's response, if the error is one:
+    /// 401 or 403 for [`ErrorKind::CredentialRefused`] from a refused
+    /// request, and the status of [`ErrorKind::ProviderStatus`].
+    pub fn http_status(&self) -> Option<u16> {
+        match self.kind {
+            ErrorKind::ProviderStatus { status } => Some(status),
+            _ => self.refused_status,
+        }
+    }
+
+    /// The error for a credential the provider refused with `status`.
+    pub(crate) fn credential_refused(status: u16, message: impl Into<String>) -> Self {
+        let mut e = Self::new(ErrorKind::CredentialRefused, message);
+        e.refused_status = Some(status);
+        e
     }
 
     /// Whether the kind has a terminal state: `Revoked`, `Replaced` or
@@ -156,6 +177,7 @@ impl fmt::Debug for Error {
             .field("message", &self.message)
             .field("source", &self.source.as_ref().map(|s| s.to_string()))
             .field("session_end", &self.session_end)
+            .field("refused_status", &self.refused_status)
             .finish()
     }
 }

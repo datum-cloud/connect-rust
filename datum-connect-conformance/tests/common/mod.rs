@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use datum_connect::credential::{CredentialSource, Static};
+use datum_connect::credential::{ConnectorKey, CredentialSource, Static};
 use datum_connect::device::{PacketReceiver, PacketSender};
 use datum_connect::masque::{self, HttpMode};
 use datum_connect::{Backoff, Client, Config, Device, Error, Event, Events, State};
 use datum_connect_conformance::provider::wire;
-use datum_connect_conformance::{ProviderOptions, TestProvider};
+use datum_connect_conformance::{AuthorizedKey, ProviderOptions, TestProvider};
 use tokio::task::JoinHandle;
 
 /// The longest any wait in a scenario may take.
@@ -43,6 +43,34 @@ pub const ROUTE_2: &str = "2001:db8:40::/48";
 pub const DST_2: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x40, 0, 0, 0, 0, 7);
 /// An address outside every prefix and route the suite uses.
 pub const OUTSIDE: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x99, 0, 0, 0, 0, 1);
+
+/// The seed of Galactic's Connector-key test vector: 0x00 to 0x1f.
+pub const KEY_SEED: [u8; 32] = {
+    let mut seed = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        seed[i] = i as u8;
+        i += 1;
+    }
+    seed
+};
+/// The key ID of [`KEY_SEED`]: the lowercase hex of its public key.
+pub const KEY_ID: &str = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";
+
+/// A provider that accepts the tokens of [`KEY_SEED`] for its VPC.
+pub async fn key_provider() -> TestProvider {
+    let p = provider().await;
+    p.authorize_key(Some(AuthorizedKey {
+        public_key: KEY_ID.to_owned(),
+        vpc: p.vpc(),
+    }));
+    p
+}
+
+/// A Connector-key source of [`KEY_SEED`] for `p`'s VPC.
+pub fn key_source(p: &TestProvider) -> ConnectorKey {
+    ConnectorKey::new(&KEY_SEED, KEY_ID, p.vpc()).unwrap()
+}
 
 pub fn backoff() -> Backoff {
     Backoff::new(Duration::from_millis(50), Duration::from_millis(400))

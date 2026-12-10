@@ -1,0 +1,63 @@
+# nFPM config for the runtime package: the shared library under its
+# SONAME, and nothing a program needs only to build. packaging/build.sh
+# sets the variables, once per format.
+#
+# The package name carries the ABI version (libdatum-connect2 on Debian,
+# libdatum_connect2 on RPM), so packages of two ABI versions can be
+# installed side by side.
+name: ${PKG_NAME}
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+release: ${PKG_RELEASE}
+version_schema: none
+section: libs
+priority: optional
+maintainer: Datum Cloud, Inc. <support@datum.net>
+vendor: Datum Cloud, Inc.
+homepage: https://github.com/datum-cloud/connect-rust
+license: Apache-2.0
+description: |-
+  Datum Connect SDK C library
+  libdatum_connect connects an application or a device to a Datum Galactic
+  VPC through a MASQUE CONNECT-IP tunnel. This package holds the shared
+  library.
+
+contents:
+  - src: ${SDK_ROOT}/lib/${SONAME}
+    dst: ${LIBDIR}/${SONAME}
+    file_info:
+      mode: 0644
+  # Owned by the package, so removing it removes the directory too.
+  - dst: /usr/share/doc/${PKG_NAME}
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ${SDK_ROOT}/LICENSE
+    dst: /usr/share/doc/${PKG_NAME}/LICENSE
+    file_info:
+      mode: 0644
+  - src: ${SDK_ROOT}/NOTICE
+    dst: /usr/share/doc/${PKG_NAME}/NOTICE
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= ${GLIBC_FLOOR})
+      - libgcc-s1
+  rpm:
+    depends:
+      - glibc >= ${GLIBC_FLOOR}
+      - libgcc
+    scripts:
+      postinstall: ${PACKAGING}/ldconfig.sh
+      postremove: ${PACKAGING}/ldconfig.sh
+
+deb:
+  # Debian runs ldconfig through this trigger rather than from maintainer
+  # scripts.
+  triggers:
+    activate_noawait:
+      - ldconfig

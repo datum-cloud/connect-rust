@@ -19,6 +19,7 @@
 
 mod h2;
 mod h3;
+pub mod keytoken;
 mod relay;
 pub mod wire;
 
@@ -32,6 +33,8 @@ use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use ipnet::Ipv6Net;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+
+pub use keytoken::{AuthorizedKey, KeyClaims};
 
 /// `SESSION_END` reason: another client took over the connector.
 pub const SESSION_END_REPLACED: u64 = 1;
@@ -106,6 +109,9 @@ pub struct RequestRecord {
     pub sdk_version: Option<String>,
     /// The status the provider answered.
     pub status: u16,
+    /// The claims of the Connector-key token it carried, if it carried one
+    /// whose form, signature and times were good.
+    pub key_claims: Option<KeyClaims>,
     /// When it arrived.
     pub at: std::time::Instant,
 }
@@ -143,8 +149,8 @@ struct Current {
     id: u64,
     ctl: mpsc::UnboundedSender<Ctl>,
     client_id: Option<String>,
-    /// Whether the session's request carried contract version 0.2, the
-    /// first to have `SESSION_END`.
+    /// Whether the session's request carried contract version 0.2 or
+    /// later. 0.2 is the first to have `SESSION_END`.
     session_end: bool,
 }
 
@@ -154,11 +160,20 @@ struct State {
     /// How long an HTTP/3 request waits before the provider decides on it.
     h3_delay: std::time::Duration,
     refusal: Option<(u16, Vec<(String, String)>)>,
+    /// The Connector key whose tokens it accepts, if any.
+    key: Option<AuthorizedKey>,
+    /// Until when it answers the key's good tokens with 401, as Galactic's
+    /// authority does for a key it hasn't synced yet.
+    key_unknown_until: Option<std::time::Instant>,
     stall_h2_reads: bool,
     admitted: Vec<Transport>,
     requests: Vec<RequestRecord>,
     received: Vec<Vec<u8>>,
     current: Option<Current>,
+    /// Whether admitting a session leaves the open one up.
+    keep_previous: bool,
+    /// Sessions left up when a newer one was admitted, oldest first.
+    previous: Vec<Current>,
     next_id: u64,
     handler: Handler,
 }
@@ -233,7 +248,8 @@ impl Shared {
                 .map(str::to_owned)
         };
         let mut s = self.state();
-        let decision = self.decide(&s, transport, req, protocol_ok);
+        let mut key_claims = None;
+        let decision = self.decide(&s, transport, req, protocol_ok, &mut key_claims);
         s.requests.push(RequestRecord {
             transport,
             contract_version: header("galactic-contract-version"),
@@ -242,22 +258,28 @@ impl Shared {
             status: decision
                 .as_ref()
                 .map_or_else(|r| r.status().as_u16(), |_| 200),
+            key_claims,
             at: std::time::Instant::now(),
         });
         decision?;
         let client_id = header("galactic-client-id");
-        if let Some(old) = s.current.take() {
-            // The provider keeps one session per connector. It says why it
-            // ends the old one, on the sessions that have the capsule.
-            let reason = if client_id.is_some() && old.client_id == client_id {
-                SESSION_END_NEWER_SESSION
-            } else {
-                SESSION_END_REPLACED
-            };
-            let _ = old.ctl.send(Ctl::End {
-                session_end: old.session_end.then(|| wire::varint(reason)),
-                reset: false,
-            });
+        let keep = s.keep_previous;
+        match s.current.take() {
+            Some(old) if keep => s.previous.push(old),
+            Some(old) => {
+                // The provider keeps one session per connector. It says why
+                // it ends the old one, on the sessions that have the capsule.
+                let reason = if client_id.is_some() && old.client_id == client_id {
+                    SESSION_END_NEWER_SESSION
+                } else {
+                    SESSION_END_REPLACED
+                };
+                let _ = old.ctl.send(Ctl::End {
+                    session_end: old.session_end.then(|| wire::varint(reason)),
+                    reset: false,
+                });
+            }
+            None => {}
         }
         let (tx, rx) = mpsc::unbounded_channel();
         s.next_id += 1;
@@ -266,7 +288,7 @@ impl Shared {
             id,
             ctl: tx,
             client_id,
-            session_end: header("galactic-contract-version").is_some_and(|v| v == "0.2"),
+            session_end: header("galactic-contract-version").is_some_and(|v| v != "0.1"),
         });
         s.admitted.push(transport);
         Ok((id, rx))
@@ -278,6 +300,7 @@ impl Shared {
         transport: Transport,
         req: &Request<()>,
         protocol_ok: bool,
+        key_claims: &mut Option<KeyClaims>,
     ) -> Result<(), Response<()>> {
         if let Some((status, headers)) = &s.refusal {
             return Err(response(*status, headers));
@@ -311,24 +334,58 @@ impl Shared {
         let Some(auth) = auth else {
             return Err(response(401, &[]));
         };
-        if auth != format!("Bearer {}", s.opts.token) {
-            return Err(response(403, &[]));
-        }
         let vpc = req
             .headers()
             .get("galactic-vpc")
             .and_then(|v| v.to_str().ok());
+        if let Some(token) = auth
+            .strip_prefix("Bearer ")
+            .and_then(|t| t.strip_prefix(keytoken::PREFIX))
+        {
+            let host = self
+                .authority
+                .rsplit_once(':')
+                .map_or(self.authority.as_str(), |(h, _)| h);
+            let not_yet = s
+                .key_unknown_until
+                .is_some_and(|t| std::time::Instant::now() < t);
+            return match keytoken::check(token, s.key.as_ref(), vpc.unwrap_or_default(), host) {
+                Ok(claims) if not_yet => {
+                    *key_claims = Some(claims);
+                    Err(response(401, &[]))
+                }
+                Ok(claims) => {
+                    *key_claims = Some(claims);
+                    Ok(())
+                }
+                Err(keytoken::Refused::OtherVpc(claims)) => {
+                    *key_claims = Some(*claims);
+                    Err(response(403, &[]))
+                }
+                Err(keytoken::Refused::Unauthenticated(why)) => {
+                    tracing::debug!(why, "key token refused");
+                    Err(response(401, &[]))
+                }
+            };
+        }
+        if auth != format!("Bearer {}", s.opts.token) {
+            return Err(response(403, &[]));
+        }
         if vpc != Some(s.opts.vpc.as_str()) {
             return Err(response(403, &[]));
         }
         Ok(())
     }
 
-    /// Forgets a session that ended, unless another replaced it.
+    /// Forgets a session that ended, unless another replaced it. When the
+    /// open session ends, the newest session it left up is the open one
+    /// again.
     pub(crate) fn session_closed(&self, id: u64) {
         let mut s = self.state();
         if s.current.as_ref().is_some_and(|c| c.id == id) {
-            s.current = None;
+            s.current = s.previous.pop();
+        } else {
+            s.previous.retain(|c| c.id != id);
         }
     }
 
@@ -411,7 +468,7 @@ impl TestProvider {
         let key_der = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
             .map_err(std::io::Error::other)?;
 
-        let (udp, tcp) = relay::bind_pair().await?;
+        let (udp, tcp) = relay::bind_pair()?;
         let port = udp.local_addr()?.port();
         let authority = format!("localhost:{port}");
         let (silent, _) = watch::channel(false);
@@ -421,11 +478,15 @@ impl TestProvider {
                 h3_mode: H3Mode::Normal,
                 h3_delay: std::time::Duration::ZERO,
                 refusal: None,
+                key: None,
+                key_unknown_until: None,
                 stall_h2_reads: false,
                 admitted: Vec::new(),
                 requests: Vec::new(),
                 received: Vec::new(),
                 current: None,
+                keep_previous: false,
+                previous: Vec::new(),
                 next_id: 0,
                 handler: Arc::new(wire::echo),
             }),
@@ -485,6 +546,18 @@ impl TestProvider {
         self.shared.state().opts.token = token.to_owned();
     }
 
+    /// Accepts Connector-key tokens of `key` from now on, besides the
+    /// token. `None` accepts none. Open sessions stay.
+    pub fn authorize_key(&self, key: Option<AuthorizedKey>) {
+        self.shared.state().key = key;
+    }
+
+    /// Answers the authorized key's good tokens with 401 until `until`, as
+    /// for a key the authority hasn't synced yet. `None` stops.
+    pub fn key_unknown_until(&self, until: Option<std::time::Instant>) {
+        self.shared.state().key_unknown_until = until;
+    }
+
     /// Changes how HTTP/3 is answered.
     pub fn set_h3(&self, mode: H3Mode) {
         self.shared.state().h3_mode = mode;
@@ -501,6 +574,14 @@ impl TestProvider {
     /// headers; `None` stops refusing.
     pub fn refuse(&self, refusal: Option<(u16, Vec<(String, String)>)>) {
         self.shared.state().refusal = refusal;
+    }
+
+    /// Whether admitting a session from now on leaves the open one up, as a
+    /// provider would that has not yet ended it. The client then decides
+    /// which session to keep: when the newer one ends, the older one is the
+    /// open session again.
+    pub fn set_keep_previous(&self, keep: bool) {
+        self.shared.state().keep_previous = keep;
     }
 
     /// Whether later sessions get an assignment and routes when admitted.

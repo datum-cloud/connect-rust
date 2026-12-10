@@ -213,8 +213,10 @@ fn error_of(e: &datum_connect_event) -> Result<&sdk::Error, Fail> {
         .ok_or_else(|| Fail::new(DATUM_CONNECT_ERR_NOT_FOUND, "the event has no error"))
 }
 
-/// Why the client went down or stopped: the error's status, and for
-/// `DATUM_CONNECT_ERR_PROVIDER_STATUS` the HTTP status (0 otherwise). Either
+/// Why the client went down or stopped: the error's status, and the HTTP
+/// status for `DATUM_CONNECT_ERR_PROVIDER_STATUS` and for a
+/// `DATUM_CONNECT_ERR_CREDENTIAL_REFUSED` the provider answered with 401 or
+/// 403 (0 otherwise). Either
 /// out-parameter may be NULL. `DATUM_CONNECT_ERR_NOT_FOUND` when the event
 /// has no error.
 #[unsafe(no_mangle)]
@@ -226,10 +228,7 @@ pub unsafe extern "C" fn datum_connect_event_error(
     guard(|| {
         // SAFETY: handle contract.
         let err = error_of(unsafe { handle(event, "event") }?)?;
-        let http = match err.kind() {
-            ErrorKind::ProviderStatus { status } => *status,
-            _ => 0,
-        };
+        let http = err.http_status().unwrap_or(0);
         // SAFETY: out-parameter contract.
         unsafe {
             out_opt(out_status, status_of(err.kind()));
