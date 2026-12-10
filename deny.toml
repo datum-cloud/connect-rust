@@ -28,8 +28,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
     # TLS uses aws-lc-rs, the rustls provider with post-quantum key exchange.
-    # ring stays unbanned: quinn-proto needs it for wasm32-unknown-unknown,
-    # which the SDK never builds.
+    # ring stays unbanned: the SDK signs Connector-key tokens with it.
     { crate = "openssl-sys", reason = "the SDK's TLS provider is aws-lc-rs" },
 ]
 
