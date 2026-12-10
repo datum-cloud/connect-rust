@@ -13,13 +13,12 @@ use rustls::crypto::CryptoProvider;
 use super::config::Resolved;
 use crate::error::Error;
 
-// TODO: rustls 0.23.48 deprecates the ring provider's `default_provider()`
-// (no post-quantum key exchange). Moving to the recommended provider changes
-// the key exchange the tunnel offers, so it needs its own change, checked
-// against the server side. Until then, keep the current behaviour.
-#[allow(deprecated)]
+/// The aws-lc-rs provider. Its key exchange groups start with the hybrid
+/// post-quantum `X25519MLKEM768`. rustls sends a classical `X25519` share in
+/// the same ClientHello, so a provider without ML-KEM still completes the
+/// handshake without a retry.
 pub(crate) fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Returns a client TLS configuration offering `alpn`.
@@ -70,5 +69,18 @@ mod tests {
         assert_eq!(err.kind(), &ErrorKind::Transient);
         assert!(!err.is_terminal());
         assert!(err.to_string().contains("No CA certificates"), "{err}");
+    }
+
+    // The tunnel offers post-quantum key exchange first, and keeps a
+    // classical group for providers without ML-KEM.
+    #[test]
+    fn provider_prefers_post_quantum_key_exchange() {
+        let groups: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
     }
 }

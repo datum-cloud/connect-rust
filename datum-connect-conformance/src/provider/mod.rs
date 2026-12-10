@@ -78,6 +78,10 @@ pub struct ProviderOptions {
     pub extended_connect: bool,
     /// Whether its HTTP/3 SETTINGS allow HTTP Datagrams.
     pub h3_datagrams: bool,
+    /// Whether its TLS accepts only the post-quantum `X25519MLKEM768` key
+    /// exchange, on both transports, so a client that doesn't offer it
+    /// fails the handshake.
+    pub post_quantum_only: bool,
 }
 
 impl Default for ProviderOptions {
@@ -92,6 +96,7 @@ impl Default for ProviderOptions {
             advertise: true,
             extended_connect: true,
             h3_datagrams: true,
+            post_quantum_only: false,
         }
     }
 }
@@ -454,19 +459,42 @@ impl Drop for TestProvider {
     }
 }
 
+/// The TLS 1.3 server configuration for one transport, offering `alpn`.
+/// With `post_quantum_only`, the only key exchange group is
+/// `X25519MLKEM768`.
+fn server_tls(
+    post_quantum_only: bool,
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    alpn: &[u8],
+) -> std::io::Result<rustls::ServerConfig> {
+    let mut crypto = rustls::crypto::aws_lc_rs::default_provider();
+    if post_quantum_only {
+        crypto.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    }
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(std::io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(std::io::Error::other)?;
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(tls)
+}
+
 impl TestProvider {
     /// Starts a provider on a free localhost port, for both transports.
     pub async fn start(opts: ProviderOptions) -> std::io::Result<TestProvider> {
-        // Deprecated in rustls 0.23.48; see `provider()` in datum-connect's
-        // masque/tls.rs. Test-only, so the key exchange offered is not at stake.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .map_err(std::io::Error::other)?;
         let cert_pem = cert.cert.pem();
         let cert_der = cert.cert.der().clone();
         let key_der = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
             .map_err(std::io::Error::other)?;
+        let pq_only = opts.post_quantum_only;
+        let h3_tls = server_tls(pq_only, cert_der.clone(), key_der.clone_key(), b"h3")?;
+        let h2_tls = server_tls(pq_only, cert_der, key_der, b"h2")?;
 
         let (udp, tcp) = relay::bind_pair()?;
         let port = udp.local_addr()?.port();
@@ -495,9 +523,8 @@ impl TestProvider {
         });
 
         let local: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
-        let (h3_addr, h3_task) =
-            h3::serve(shared.clone(), local, cert_der.clone(), key_der.clone_key())?;
-        let (h2_addr, h2_task) = h2::serve(shared.clone(), local, cert_der, key_der).await?;
+        let (h3_addr, h3_task) = h3::serve(shared.clone(), local, h3_tls)?;
+        let (h2_addr, h2_task) = h2::serve(shared.clone(), local, h2_tls).await?;
         let relays = relay::start(shared.clone(), udp, tcp, h3_addr, h2_addr);
         let mut tasks = vec![h3_task, h2_task];
         tasks.extend(relays);

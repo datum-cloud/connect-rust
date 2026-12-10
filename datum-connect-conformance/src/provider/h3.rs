@@ -10,7 +10,6 @@ use std::sync::Arc;
 use bytes::{Buf, Bytes, BytesMut};
 use datum_connect::Transport;
 use quinn::crypto::rustls::QuicServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::task::JoinHandle;
 
 use super::wire::{get_varint, put_varint, session_end_capsule};
@@ -19,14 +18,8 @@ use super::{Ctl, Shared, admitted_response};
 pub(crate) fn serve(
     shared: Arc<Shared>,
     addr: SocketAddr,
-    cert: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
+    tls: rustls::ServerConfig,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
-    let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .map_err(std::io::Error::other)?;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic = QuicServerConfig::try_from(tls).map_err(std::io::Error::other)?;
     let config = quinn::ServerConfig::with_crypto(Arc::new(quic));
     let endpoint = quinn::Endpoint::server(config, addr)?;

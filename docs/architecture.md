@@ -254,7 +254,7 @@ impl ConnectorKey {
 ```
 
 - **Inputs.** `seed` is the key's 32-byte Ed25519 seed (RFC 8032), `key_id` the lowercase hex of its public key, and `vpc` the VPC the key is authorized for. `new` fails with `InvalidConfig` for a seed that is not 32 bytes or a key ID that is not the seed's public key. `Client::new` fails with `InvalidConfig` when the source's VPC is not the configured one, when the authority's host is an IP address, or when the propagation deadline is zero.
-- **Tokens.** Each attempt signs a new token: `key` is the key ID, `vpc` the source's VPC, `aud` the host of the configured authority (never the endpoint or the server name), `iat` the current time, `exp` 300 seconds later, and `nonce` 16 bytes from the OS's random generator, in unpadded base64url. The payload's members are written in the order `key`, `vpc`, `aud`, `iat`, `exp`, `nonce`, with no whitespace, so a token signed with Galactic's test-vector inputs matches its test vector byte for byte; a unit test and a conformance test check this. Signing uses `ring`, the crate that is already the TLS provider.
+- **Tokens.** Each attempt signs a new token: `key` is the key ID, `vpc` the source's VPC, `aud` the host of the configured authority (never the endpoint or the server name), `iat` the current time, `exp` 300 seconds later, and `nonce` 16 bytes from the OS's random generator, in unpadded base64url. The payload's members are written in the order `key`, `vpc`, `aud`, `iat`, `exp`, `nonce`, with no whitespace, so a token signed with Galactic's test-vector inputs matches its test vector byte for byte; a unit test and a conformance test check this. Signing uses `ring`.
 - **Secrets.** The seed is held in a `Zeroizing` buffer and wiped when the source is dropped. `Debug` prints the key ID and the VPC only. A token is a `BearerToken`, so it is redacted like any other, and the redaction test runs a Connector key too.
 - **Propagation.** `with_propagation` sets how long a 401 is retried before the key counts as revoked, 30 seconds by default.
 
@@ -675,7 +675,7 @@ The release workflow runs by hand for an existing tag and draft release. The tag
 
 On a pull request that touches the library, the packaging or the workflow, it builds and tests the archives and packages and publishes nothing.
 
-The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to iOS and Android without CMake or a C toolchain for the target.
+The crypto provider is `aws-lc-rs`, not `ring`, because `ring` has no ML-KEM and rustls deprecates its `ring` provider for that reason. With `aws-lc-rs` the client offers `X25519MLKEM768` first and sends an `X25519` share in the same ClientHello, so a provider without ML-KEM completes the handshake without a retry. `aws-lc-sys` builds with `cc`, not CMake, and needs a C compiler for the target, as `ring` did: Xcode for iOS, the NDK for Android.
 
 ## Dependencies
 
@@ -685,13 +685,13 @@ The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to
 | `quinn` 0.11                                                       | QUIC                                         | pure Rust, rustls                                                                                                                      |
 | `h3`, `h3-quinn`                                                   | HTTP/3 Extended CONNECT                      | vendored from a pinned revision with local protocol fixes; the SDK integration is in `masque/h3.rs`. Datagrams go through quinn directly |
 | `h2` 0.4                                                           | HTTP/2 Extended CONNECT                      | the client checks the provider's `SETTINGS_ENABLE_CONNECT_PROTOCOL`                                                                    |
-| `rustls` 0.23 (`ring`), `tokio-rustls`, `rustls-platform-verifier` | TLS 1.3, platform trust                      |                                                                                                                                        |
+| `rustls` 0.23 (`aws-lc-rs`), `tokio-rustls`, `rustls-platform-verifier` | TLS 1.3, platform trust                 | post-quantum key exchange                                                                                                              |
 | `http`, `bytes`                                                    | request types, buffers                       |                                                                                                                                        |
 | `ipnet`                                                            | IPv6 prefixes                                |                                                                                                                                        |
 | `tun-rs`                                                           | TUN and descriptor devices                   | feature `tun`                                                                                                                          |
 | `rtnetlink`, `futures-util`                                        | Linux network configuration                  | feature `netconfig`                                                                                                                    |
 | `serde`, `serde_json`                                              | grant parsing, Connector-key payloads        |                                                                                                                                        |
-| `ring`                                                             | Ed25519 for Connector-key tokens             | already in the tree as the TLS provider                                                                                                |
+| `ring`                                                             | Ed25519 for Connector-key tokens             | widely used; separate from the TLS provider                                                                                            |
 | `zeroize`, `subtle`                                                | wiping credentials, constant-time comparison |                                                                                                                                        |
 | `tracing`                                                          | logging                                      |                                                                                                                                        |
 | `tokio-util`                                                       | `CancellationToken`                          |                                                                                                                                        |
@@ -700,7 +700,7 @@ The crypto provider is `ring`, not `aws-lc-rs`, because `ring` cross-compiles to
 Each dependency is checked for maintenance and license when it is added, and pinned in `Cargo.lock`, which is committed. `cargo deny` enforces the policy in `deny.toml`:
 
 - Licenses: Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0 and Zlib. Anything else fails the check.
-- Bans: `aws-lc-rs`, `aws-lc-sys` and `openssl-sys`, because the TLS provider is `ring`; and wildcard version requirements.
+- Bans: `openssl-sys`, because the TLS provider is `aws-lc-rs`; and wildcard version requirements.
 - Sources: crates.io only. A crate from any other registry or from a Git repository fails the check. `h3` and `h3-quinn` are path dependencies on the patched copies in `third_party/hyperium-h3/`.
 - Advisories: a crate with a RustSec advisory fails the check, and so does a yanked crate.
 

@@ -118,6 +118,7 @@ int main(void) {
 
 ## Platform notes
 
+- **iOS.** `task build:ios` builds for iOS 13 or later. Set `IPHONEOS_DEPLOYMENT_TARGET` to raise that floor.
 - **Android.** The C library doesn't yet expose the platform verifier's initialization, so set `datum_connect_config_set_root_ca_pem`.
 - **Forking.** The library runs on its own threads, started on first use. A process that forks must create clients only in the child.
 - **Applying the network.** `datum_connect_network_apply` works on Linux only and needs `CAP_NET_ADMIN`. The client never calls it.
