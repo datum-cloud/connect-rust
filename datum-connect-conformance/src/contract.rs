@@ -20,7 +20,7 @@
 /// The literal behind [`REVISION`], so the URLs can be built with `concat!`.
 macro_rules! revision {
     () => {
-        "7d0fadfd64383b2358d0bd5ea03da0ae73d1c473"
+        "fd0f1a881185d70bc88a97dd8229fdc21107d3a4"
     };
 }
 
@@ -64,7 +64,7 @@ pub const MASQUE_TEXT: &str = include_str!("../transports/masque.md");
 
 /// Scenarios that can't run against any provider yet, each with the reason.
 /// Each has an ignored test, and the coverage gate and the report count it
-/// as blocked, never as passed. Version 0.2 blocks none.
+/// as blocked, never as passed. Version 0.3 blocks none.
 pub const BLOCKED: &[(&str, &str)] = &[];
 
 /// The reason a scenario is blocked, if [`BLOCKED`] lists it.

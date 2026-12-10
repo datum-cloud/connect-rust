@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::credential::{BearerToken, BoxFuture, CredentialSource};
+use crate::credential::{BearerToken, BoxFuture, ConnectorKey, CredentialSource, Target};
 use crate::device::{Device, DeviceClaim, DeviceLink};
 use crate::error::{Error, ErrorKind};
 use crate::masque;
@@ -27,6 +27,12 @@ const EVENT_BUFFER: usize = 16;
 /// How long a tunnel must stay up, from the first `up` of its attempt, for
 /// the backoff to start over.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// The wait after a Connector key's first 401. It doubles after each
+/// further 401, up to [`KEY_RETRY_MAX`].
+const KEY_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between a Connector key's retries after a 401.
+const KEY_RETRY_MAX: Duration = Duration::from_secs(8);
 
 /// Where a client is in its lifecycle. The names are the contract's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,10 +233,61 @@ pub(crate) trait Tunnel: Send + Sync {
 
     fn run<'a>(
         &'a self,
-        token: &'a BearerToken,
+        credential: &'a Credential,
         device: Arc<DeviceLink>,
         reporter: Arc<Reporter>,
     ) -> BoxFuture<'a, Error>;
+}
+
+/// What a tunnel attempt dials with. The attempt's first dial carries the
+/// token the client fetched for the attempt, the one the refusal rules
+/// compare with a refetched one. Every later dial of the attempt, such as
+/// the other HTTP version or a move back to HTTP/3, asks a Connector key for
+/// a newly signed token: a key token lives at most 300 seconds, and a move
+/// can come long after the attempt started. Every other source's token is
+/// reused for the whole attempt, as the source is asked once per attempt.
+pub(crate) struct Credential {
+    token: BearerToken,
+    dialed: AtomicBool,
+    /// The source and target to sign with, for a Connector key only.
+    key: Option<(Arc<dyn CredentialSource>, Target)>,
+}
+
+impl Credential {
+    pub(crate) fn new(
+        token: BearerToken,
+        source: &Arc<dyn CredentialSource>,
+        target: &Target,
+    ) -> Self {
+        Self {
+            token,
+            dialed: AtomicBool::new(false),
+            key: source
+                .connector_key()
+                .is_some()
+                .then(|| (source.clone(), target.clone())),
+        }
+    }
+
+    /// The token the client fetched for this attempt.
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> &BearerToken {
+        &self.token
+    }
+
+    /// The token for the attempt's next dial.
+    pub(crate) async fn for_dial(&self) -> Result<BearerToken, Error> {
+        if !self.dialed.swap(true, Ordering::AcqRel) {
+            return Ok(self.token.clone());
+        }
+        match &self.key {
+            Some((source, target)) => source
+                .credential_for(target)
+                .await
+                .map_err(|_| source_failure()),
+            None => Ok(self.token.clone()),
+        }
+    }
 }
 
 struct Snapshot {
@@ -252,6 +309,8 @@ struct Counters {
 struct Inner {
     tunnel: Box<dyn Tunnel>,
     credential: Arc<dyn CredentialSource>,
+    /// The authority's host and the VPC, passed to the credential source.
+    target: Target,
     backoff: Backoff,
     stable_after: Mutex<Duration>,
 
@@ -326,17 +385,33 @@ impl Client {
     /// malformed. The client starts in [`State::Down`].
     pub fn new(config: Config) -> Result<Client, Error> {
         validate_backoff(&config.backoff)?;
+        let target = config.masque.target()?;
+        if let Some(key) = config.credential.connector_key() {
+            check_connector_key(key, &target)?;
+        }
         let tunnel = masque::Tunnel::new(config.masque)?;
-        Ok(Self::with_tunnel(
+        Ok(Self::with_parts(
             Box::new(tunnel),
             config.credential,
+            target,
             config.backoff,
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_tunnel(
         tunnel: Box<dyn Tunnel>,
         credential: Arc<dyn CredentialSource>,
+        backoff: Backoff,
+    ) -> Client {
+        let target = Target::new("masque.example.net", "tenant-ns/vpc");
+        Self::with_parts(tunnel, credential, target, backoff)
+    }
+
+    fn with_parts(
+        tunnel: Box<dyn Tunnel>,
+        credential: Arc<dyn CredentialSource>,
+        target: Target,
         backoff: Backoff,
     ) -> Client {
         let (events, _) = broadcast::channel(EVENT_BUFFER);
@@ -344,6 +419,7 @@ impl Client {
             inner: Arc::new(Inner {
                 tunnel,
                 credential,
+                target,
                 backoff,
                 stable_after: Mutex::new(STABLE_AFTER),
                 snapshot: Mutex::new(Snapshot {
@@ -519,13 +595,17 @@ impl Client {
         let inner = &self.inner;
         let mut wait = inner.backoff.initial;
         let mut pending: Option<BearerToken> = None;
+        // A Connector key refused with 401: the propagation deadline, and
+        // the next wait. Opened by the first 401 since the run started or a
+        // tunnel last came up, and closed when a tunnel comes up.
+        let mut key_retry: Option<(Instant, Duration)> = None;
         loop {
             inner.emit(Event::plain(State::Connecting));
 
             let refetched = pending.is_some();
             let token = match pending.take() {
                 Some(t) => t,
-                None => match inner.credential.credential().await {
+                None => match inner.credential.credential_for(&inner.target).await {
                     Ok(t) => t,
                     Err(_) => {
                         self.down(source_failure(), &mut wait).await;
@@ -544,13 +624,15 @@ impl Client {
                 wait = inner.backoff.initial;
             }
             let reporter = Arc::new(Reporter::new(inner.clone()));
+            let credential = Credential::new(token.clone(), &inner.credential, &inner.target);
             let ended = tokio::select! {
                 _ = inner.changed() => Ended::NetworkChanged,
-                e = inner.tunnel.run(&token, link.clone(), reporter.clone()) => Ended::Tunnel(e),
+                e = inner.tunnel.run(&credential, link.clone(), reporter.clone()) => Ended::Tunnel(e),
             };
             let first_up = reporter.end();
             if first_up.is_some() {
                 inner.counters.reconnects.fetch_add(1, Ordering::Relaxed);
+                key_retry = None;
             }
 
             let err = match ended {
@@ -588,7 +670,7 @@ impl Client {
                 {
                     wait = inner.backoff.initial;
                 }
-                let next = match inner.credential.credential().await {
+                let next = match inner.credential.credential_for(&inner.target).await {
                     Ok(t) => t,
                     Err(_) => {
                         self.down(source_failure(), &mut wait).await;
@@ -612,11 +694,48 @@ impl Client {
                 continue;
             }
 
+            if *err.kind() == ErrorKind::CredentialRefused
+                && let Some(key) = inner.credential.connector_key()
+            {
+                // A Connector key signs a new token for every attempt, so
+                // the refetch-once rule doesn't fit it. A 401 may mean the
+                // provider doesn't know the key yet, so it is retried until
+                // the propagation deadline. A 403 means the key is
+                // authorized for another VPC, which no new token fixes.
+                match err.http_status() {
+                    Some(403) => {
+                        return Err(
+                            self.revoke(&err, "the provider refused the Connector key with 403")
+                        );
+                    }
+                    Some(401) if first_up.is_none() => {
+                        let now = Instant::now();
+                        let (deadline, next_wait) =
+                            key_retry.get_or_insert((now + key.propagation(), KEY_RETRY_FIRST));
+                        if now >= *deadline {
+                            return Err(self.revoke(
+                                &err,
+                                "the Connector key was still refused at its propagation deadline",
+                            ));
+                        }
+                        // No wait ends after the deadline, so the last try
+                        // is at the deadline.
+                        let pause = (*next_wait).min(*deadline - now);
+                        *next_wait = (*next_wait * 2).min(KEY_RETRY_MAX);
+                        warn!(error = %err, retry_in = ?pause, "Connector key refused; retrying until its propagation deadline");
+                        inner.emit(Event::failed(State::Down, err));
+                        self.pause(pause, &mut wait).await;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
             if *err.kind() == ErrorKind::CredentialRefused && first_up.is_none() {
                 if refetched {
                     return Err(self.revoke(&err, "a fresh credential was refused too"));
                 }
-                let next = match inner.credential.credential().await {
+                let next = match inner.credential.credential_for(&inner.target).await {
                     Ok(t) => t,
                     Err(_) => {
                         self.down(source_failure(), &mut wait).await;
@@ -663,16 +782,23 @@ impl Client {
     /// Waits out the backoff and doubles it. A network change cuts the wait
     /// short and resets it.
     async fn wait(&self, wait: &mut Duration) {
+        if !self.pause(*wait, wait).await {
+            *wait = (*wait * 2).min(self.inner.backoff.max);
+        }
+    }
+
+    /// Waits for `d`. A network change cuts the wait short and resets the
+    /// backoff `wait`; it returns whether one did.
+    async fn pause(&self, d: Duration, wait: &mut Duration) -> bool {
         let inner = &self.inner;
         tokio::select! {
             _ = inner.changed() => {
                 info!("network changed; retrying now");
                 inner.tunnel.network_changed();
                 *wait = inner.backoff.initial;
+                true
             }
-            _ = tokio::time::sleep(*wait) => {
-                *wait = (*wait * 2).min(inner.backoff.max);
-            }
+            _ = tokio::time::sleep(d) => false,
         }
     }
 }
@@ -686,6 +812,31 @@ fn validate_backoff(b: &Backoff) -> Result<(), Error> {
     if b.max < b.initial {
         return Err(Error::invalid_config(
             "backoff: max must be at least initial",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a Connector-key source against the client's configuration: its
+/// tokens name the configured VPC and a host name, never an IP address, as
+/// their audience.
+fn check_connector_key(key: &ConnectorKey, target: &Target) -> Result<(), Error> {
+    if key.vpc() != target.vpc() {
+        return Err(Error::invalid_config(format!(
+            "connector key: the key's VPC {:?} is not the client's VPC {:?}",
+            key.vpc(),
+            target.vpc()
+        )));
+    }
+    if target.host().parse::<std::net::IpAddr>().is_ok() {
+        return Err(Error::invalid_config(format!(
+            "connector key: the authority's host {:?} is an IP address; a key token needs a host name",
+            target.host()
+        )));
+    }
+    if key.propagation().is_zero() {
+        return Err(Error::invalid_config(
+            "connector key: the propagation deadline must be more than zero",
         ));
     }
     Ok(())
@@ -852,7 +1003,7 @@ impl Reporter {
         impl Tunnel for Never {
             fn run<'a>(
                 &'a self,
-                _token: &'a BearerToken,
+                _credential: &'a Credential,
                 _device: Arc<DeviceLink>,
                 _reporter: Arc<Reporter>,
             ) -> BoxFuture<'a, Error> {

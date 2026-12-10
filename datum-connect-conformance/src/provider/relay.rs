@@ -7,6 +7,7 @@
 //! unanswered, without the servers knowing.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -17,15 +18,71 @@ use tokio::task::JoinHandle;
 
 use super::{H3Mode, Shared};
 
+/// How many port pairs [`bind_pair`] tries before it gives up.
+const BIND_ATTEMPTS: usize = 64;
+
 /// Binds a UDP socket and a TCP listener on the same free localhost port.
-pub(crate) async fn bind_pair() -> std::io::Result<(UdpSocket, TcpListener)> {
+pub(crate) fn bind_pair() -> std::io::Result<(UdpSocket, TcpListener)> {
+    let (udp, tcp) = pick_pair(
+        BIND_ATTEMPTS,
+        |port| {
+            let s = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
+            let port = s.local_addr()?.port();
+            Ok((s, port))
+        },
+        |port| {
+            let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+            let port = l.local_addr()?.port();
+            Ok((l, port))
+        },
+    )?;
+    udp.set_nonblocking(true)?;
+    tcp.set_nonblocking(true)?;
+    Ok((UdpSocket::from_std(udp)?, TcpListener::from_std(tcp)?))
+}
+
+/// Finds a port free for both protocols: one protocol binds port 0, and
+/// the other binds the port it got.
+///
+/// A port free for one protocol can still be refused to the other. Windows
+/// refuses a port in a range it reserves (for Hyper-V or WinNAT, say) with
+/// `PermissionDenied`, and those ranges can be hundreds of ports wide. So a
+/// refused attempt keeps its socket open until the end, which stops the
+/// system handing out the same port again, and the attempts take turns at
+/// which protocol picks the port, so neither protocol's reserved ranges
+/// can trap every attempt. Only `AddrInUse` and `PermissionDenied` are
+/// retried; any other error is returned at once.
+fn pick_pair<U, T>(
+    attempts: usize,
+    mut udp: impl FnMut(u16) -> std::io::Result<(U, u16)>,
+    mut tcp: impl FnMut(u16) -> std::io::Result<(T, u16)>,
+) -> std::io::Result<(U, T)> {
+    let mut refused_udp = Vec::new();
+    let mut refused_tcp = Vec::new();
     let mut last = None;
-    for _ in 0..32 {
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let port = udp.local_addr()?.port();
-        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
-            Ok(tcp) => return Ok((udp, tcp)),
-            Err(e) => last = Some(e),
+    for attempt in 0..attempts {
+        let err = if attempt % 2 == 0 {
+            let (u, port) = udp(0)?;
+            match tcp(port) {
+                Ok((t, _)) => return Ok((u, t)),
+                Err(e) => {
+                    refused_udp.push(u);
+                    e
+                }
+            }
+        } else {
+            let (t, port) = tcp(0)?;
+            match udp(port) {
+                Ok((u, _)) => return Ok((u, t)),
+                Err(e) => {
+                    refused_tcp.push(t);
+                    e
+                }
+            }
+        };
+        match err.kind() {
+            ErrorKind::AddrInUse | ErrorKind::PermissionDenied => last = Some(err),
+            _ => return Err(err),
         }
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("no free port pair")))
@@ -118,4 +175,142 @@ async fn pipe(
         }
     }
     let _ = to.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::io::{Error, ErrorKind};
+    use std::rc::Rc;
+
+    use super::{bind_pair, pick_pair};
+
+    /// A fake socket: its port is taken until it is dropped.
+    struct Fake(u16, Rc<RefCell<BTreeSet<u16>>>);
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.1.borrow_mut().remove(&self.0);
+        }
+    }
+
+    /// Takes `port`, or the lowest free port from `from` when it is 0, the
+    /// way a system that hands out freed ports again would.
+    fn take(taken: &Rc<RefCell<BTreeSet<u16>>>, port: u16, from: u16) -> (Fake, u16) {
+        let mut set = taken.borrow_mut();
+        let port = if port == 0 {
+            (from..).find(|p| !set.contains(p)).unwrap()
+        } else {
+            port
+        };
+        set.insert(port);
+        (Fake(port, taken.clone()), port)
+    }
+
+    #[test]
+    fn a_reserved_tcp_range_is_left_behind() {
+        // UDP hands out ports from 50000; TCP refuses 50000..50500, as a
+        // Windows reserved range would, and hands out ports from 60000.
+        let udp_taken = Rc::new(RefCell::new(BTreeSet::new()));
+        let tcp_taken = Rc::new(RefCell::new(BTreeSet::new()));
+        let (u, t) = pick_pair(
+            8,
+            |port| {
+                if port != 0 && udp_taken.borrow().contains(&port) {
+                    return Err(Error::from(ErrorKind::AddrInUse));
+                }
+                Ok(take(&udp_taken, port, 50000))
+            },
+            |port| {
+                if (50000..50500).contains(&port) {
+                    return Err(Error::from(ErrorKind::PermissionDenied));
+                }
+                Ok(take(&tcp_taken, port, 60000))
+            },
+        )
+        .unwrap();
+        assert_eq!(u.0, t.0);
+        assert!(!(50000..50500).contains(&u.0), "port {}", u.0);
+        // The refused sockets are closed once a pair is found.
+        assert_eq!(*udp_taken.borrow(), BTreeSet::from([u.0]));
+        assert_eq!(*tcp_taken.borrow(), BTreeSet::from([t.0]));
+    }
+
+    #[test]
+    fn a_refused_port_is_not_tried_again() {
+        // Both protocols hand out the lowest free port, and 40000 is
+        // refused to each when the other picked it. The third attempt gets
+        // 40001 only because the first one's UDP socket still holds 40000.
+        let udp_taken = Rc::new(RefCell::new(BTreeSet::new()));
+        let tcp_taken = Rc::new(RefCell::new(BTreeSet::new()));
+        let mut tried = Vec::new();
+        let (u, t) = pick_pair(
+            4,
+            |port| {
+                if port == 40000 {
+                    return Err(Error::from(ErrorKind::PermissionDenied));
+                }
+                Ok(take(&udp_taken, port, 40000))
+            },
+            |port| {
+                tried.push(port);
+                if port == 40000 {
+                    return Err(Error::from(ErrorKind::PermissionDenied));
+                }
+                Ok(take(&tcp_taken, port, 40000))
+            },
+        )
+        .unwrap();
+        assert_eq!(u.0, t.0);
+        assert_eq!(u.0, 40001);
+        assert_eq!(tried, vec![40000, 0, 40001]);
+    }
+
+    #[test]
+    fn other_errors_are_returned_at_once() {
+        let mut calls = 0;
+        let err = pick_pair(
+            8,
+            |_| Ok(((), 40000)),
+            |_| -> std::io::Result<((), u16)> {
+                calls += 1;
+                Err(Error::from(ErrorKind::InvalidInput))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn the_last_refusal_is_returned_when_every_attempt_fails() {
+        let err = pick_pair(
+            3,
+            |p| {
+                if p == 0 {
+                    Ok(((), 40000))
+                } else {
+                    Err(Error::from(ErrorKind::AddrInUse))
+                }
+            },
+            |p| {
+                if p == 0 {
+                    Ok(((), 40000))
+                } else {
+                    Err(Error::from(ErrorKind::PermissionDenied))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn both_sockets_share_one_port() {
+        let (udp, tcp) = bind_pair().unwrap();
+        assert_eq!(udp.local_addr().unwrap(), tcp.local_addr().unwrap());
+    }
 }

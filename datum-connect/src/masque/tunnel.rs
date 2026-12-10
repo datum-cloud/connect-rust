@@ -5,6 +5,7 @@
 //! One tunnel attempt: choosing a transport, forwarding packets, following
 //! network updates, and moving from HTTP/2 back to HTTP/3.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
@@ -21,8 +22,10 @@ use super::config::{DEFAULT_H3_RETRY, HttpMode, MAX_H3_RETRY, Resolved};
 use super::packet::{self, Verdict};
 use super::session::{Assignment, SendOutcome, Session};
 use super::{Config, DialError, h2, h3};
-use crate::client::{self, Reporter};
-use crate::credential::{BearerToken, BoxFuture};
+use crate::client::{self, Credential, Reporter};
+#[cfg(test)]
+use crate::credential::BearerToken;
+use crate::credential::BoxFuture;
 use crate::device::{self, DeviceLink};
 use crate::error::{Error, ErrorKind};
 use crate::network::{Path, Transport};
@@ -36,6 +39,15 @@ const REPLY_WAIT: Duration = Duration::from_secs(1);
 const RECEIVE_BURST: u32 = 64;
 
 const IPV6_HEADER: usize = 40;
+
+/// How many destinations outside the routes the forward loop remembers
+/// having logged at info. Past this, the one dropped longest ago is
+/// forgotten, so a flood of distinct destinations can't grow memory.
+const OFF_ROUTE_SEEN: usize = 256;
+
+/// The shortest time between two debug lines about packets dropped toward
+/// a destination already logged at info.
+const OFF_ROUTE_DEBUG_EVERY: Duration = Duration::from_secs(10);
 
 /// An attempt to open the HTTP/3 session a tunnel on HTTP/2 moves to.
 type Upgrade<'a> = BoxFuture<'a, Result<Session, DialError>>;
@@ -82,11 +94,70 @@ impl Selector {
     }
 }
 
+/// What to log for a packet dropped because its destination is outside
+/// the routes.
+#[derive(Debug, PartialEq, Eq)]
+enum OffRouteLine {
+    /// The first drop toward this destination: one line at info.
+    Info,
+    /// A later drop: a line at debug, with how many drops went unlogged
+    /// since the last debug line.
+    Debug { suppressed: u64 },
+    /// A later drop inside the debug rate limit: no line.
+    Quiet,
+}
+
+/// Decides how the forward loop logs packets dropped because their
+/// destination is outside the routes. The first drop toward a destination
+/// logs at info; later ones log at debug, at most once per
+/// `OFF_ROUTE_DEBUG_EVERY` for all destinations together.
+#[derive(Default)]
+struct OffRouteLog {
+    /// Destinations already logged at info, the most recent last.
+    seen: VecDeque<Ipv6Addr>,
+    last_debug: Option<Instant>,
+    suppressed: u64,
+}
+
+impl OffRouteLog {
+    fn record(&mut self, dst: Ipv6Addr, now: Instant) -> OffRouteLine {
+        let Some(i) = self.seen.iter().position(|a| *a == dst) else {
+            if self.seen.len() == OFF_ROUTE_SEEN {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(dst);
+            return OffRouteLine::Info;
+        };
+        if i + 1 != self.seen.len() {
+            self.seen.remove(i);
+            self.seen.push_back(dst);
+        }
+        if self
+            .last_debug
+            .is_some_and(|t| now.saturating_duration_since(t) < OFF_ROUTE_DEBUG_EVERY)
+        {
+            self.suppressed += 1;
+            return OffRouteLine::Quiet;
+        }
+        self.last_debug = Some(now);
+        OffRouteLine::Debug {
+            suppressed: std::mem::take(&mut self.suppressed),
+        }
+    }
+}
+
 /// The MASQUE tunnel the client runs, one attempt at a time.
 pub(crate) struct Tunnel {
     cfg: Arc<Resolved>,
     selector: Mutex<Selector>,
+    /// Stands in for the provider in tests: it gets each dial's transport
+    /// and token.
+    #[cfg(test)]
+    dialer: Option<Dialer>,
 }
+
+#[cfg(test)]
+type Dialer = Box<dyn Fn(Transport, BearerToken) -> Upgrade<'static> + Send + Sync>;
 
 impl Tunnel {
     pub(crate) fn new(config: Config) -> Result<Self, Error> {
@@ -99,6 +170,8 @@ impl Tunnel {
                 wait: base,
                 skip_until: None,
             }),
+            #[cfg(test)]
+            dialer: None,
         })
     }
 
@@ -106,16 +179,26 @@ impl Tunnel {
         self.selector.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn dial(&self, t: Transport, token: &BearerToken) -> Result<Session, DialError> {
+    /// Opens a session on `t`, with the token `credential` gives this dial.
+    async fn dial(&self, t: Transport, credential: &Credential) -> Result<Session, DialError> {
+        // The other HTTP version can't get past a source that fails.
+        let token = credential.for_dial().await.map_err(|error| DialError {
+            error,
+            try_other_transport: false,
+        })?;
+        #[cfg(test)]
+        if let Some(dialer) = &self.dialer {
+            return dialer(t, token).await;
+        }
         match t {
-            Transport::H3 => h3::dial(&self.cfg, token).await,
-            Transport::H2 => h2::dial(&self.cfg, token).await,
+            Transport::H3 => h3::dial(&self.cfg, &token).await,
+            Transport::H2 => h2::dial(&self.cfg, &token).await,
         }
     }
 
     /// Opens a session on the first transport that admits it. The flag is
     /// true when HTTP/3 was tried, or skipped, and HTTP/2 used instead.
-    async fn connect(&self, token: &BearerToken) -> Result<(Session, bool), Error> {
+    async fn connect(&self, credential: &Credential) -> Result<(Session, bool), Error> {
         let mut order: &[Transport] = match self.cfg.http {
             HttpMode::H3 => &[Transport::H3],
             HttpMode::H2 => &[Transport::H2],
@@ -131,7 +214,7 @@ impl Tunnel {
         }
         let mut last = Error::transient("masque: no transport");
         for (i, t) in order.iter().enumerate() {
-            match self.dial(*t, token).await {
+            match self.dial(*t, credential).await {
                 Ok(s) => return Ok((s, i > 0 || skipped)),
                 Err(d) => {
                     if !d.try_other_transport {
@@ -150,11 +233,11 @@ impl Tunnel {
 
     async fn attempt(
         &self,
-        token: &BearerToken,
+        credential: &Credential,
         link: Arc<DeviceLink>,
         reporter: Arc<Reporter>,
     ) -> Error {
-        let (first, fallback) = match self.connect(token).await {
+        let (first, fallback) = match self.connect(credential).await {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -162,7 +245,9 @@ impl Tunnel {
             self.selector().h3_up();
         }
         let move_back = fallback && self.cfg.http == HttpMode::Auto && self.cfg.h3_retry.is_some();
-        let dial_h3 = || -> Upgrade<'_> { Box::pin(h3::dial(&self.cfg, token)) };
+        // Each move dials with a token of its own: a Connector key's first
+        // token has expired by the time a move comes 5 minutes in.
+        let dial_h3 = || -> Upgrade<'_> { Box::pin(self.dial(Transport::H3, credential)) };
         self.forward(first, fallback, move_back, &dial_h3, link, reporter)
             .await
     }
@@ -206,6 +291,7 @@ impl Tunnel {
             link: link.clone(),
             busy: None,
         };
+        let mut off_route = OffRouteLog::default();
 
         loop {
             let ready = assigned && assignment.has_changed().is_ok_and(|changed| !changed);
@@ -239,6 +325,21 @@ impl Tunnel {
                         Verdict::Drop(why) => {
                             debug!(why, "dropping a packet from the device");
                             reporter.dropped();
+                        }
+                        Verdict::OffRoute(dst) => {
+                            reporter.dropped();
+                            match off_route.record(dst, Instant::now()) {
+                                OffRouteLine::Info => info!(
+                                    destination = %dst,
+                                    "dropping packets to an address outside the assigned routes"
+                                ),
+                                OffRouteLine::Debug { suppressed } => debug!(
+                                    destination = %dst,
+                                    suppressed,
+                                    "dropping a packet to an address outside the assigned routes"
+                                ),
+                                OffRouteLine::Quiet => {}
+                            }
                         }
                         Verdict::TooBig(ptb) => {
                             reporter.dropped();
@@ -410,11 +511,11 @@ impl client::Tunnel for Tunnel {
 
     fn run<'a>(
         &'a self,
-        token: &'a BearerToken,
+        credential: &'a Credential,
         device: Arc<DeviceLink>,
         reporter: Arc<Reporter>,
     ) -> BoxFuture<'a, Error> {
-        Box::pin(self.attempt(token, device, reporter))
+        Box::pin(self.attempt(credential, device, reporter))
     }
 }
 
@@ -623,6 +724,7 @@ mod tests {
 
     use super::*;
     use crate::client::{Client, State};
+    use crate::credential::{ConnectorKey, CredentialSource, Static, TOKEN_LIFETIME, Target};
     use crate::device::{Device, DeviceIo, IoFuture};
     use crate::masque::capsule::parse_route_advertisement;
     use crate::masque::capsule::tests::range_v6;
@@ -985,6 +1087,187 @@ mod tests {
         assert_eq!(client.stats().packets_out, 1);
     }
 
+    /// The Unix time the paused clock starts at.
+    const EPOCH: u64 = 1_800_000_000;
+
+    /// A Connector key that issues its tokens on the paused clock, with a
+    /// count for a nonce. It keeps the issue time and nonce of each token it
+    /// signed, so a fake provider can check a token's age as Galactic's
+    /// authority does.
+    struct PausedKey {
+        key: ConnectorKey,
+        start: Instant,
+        signed: Mutex<Vec<(BearerToken, u64, u8)>>,
+    }
+
+    impl PausedKey {
+        fn new() -> Self {
+            let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+            let key = ConnectorKey::new(
+                &seed,
+                "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+                "ns/vpc",
+            )
+            .unwrap();
+            Self {
+                key,
+                start: Instant::now(),
+                signed: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn now(&self) -> u64 {
+            EPOCH + self.start.elapsed().as_secs()
+        }
+
+        /// The issue time and nonce of `token`, if this source signed it.
+        fn claims(&self, token: &BearerToken) -> Option<(u64, u8)> {
+            let signed = self.signed.lock().unwrap();
+            signed
+                .iter()
+                .find(|(t, _, _)| t == token)
+                .map(|(_, iat, nonce)| (*iat, *nonce))
+        }
+    }
+
+    impl CredentialSource for PausedKey {
+        fn credential(&self) -> BoxFuture<'_, Result<BearerToken, Error>> {
+            Box::pin(async { Err(Error::transient("needs a target")) })
+        }
+
+        fn credential_for<'a>(
+            &'a self,
+            target: &'a Target,
+        ) -> BoxFuture<'a, Result<BearerToken, Error>> {
+            Box::pin(async move {
+                let mut signed = self.signed.lock().unwrap();
+                let nonce = u8::try_from(signed.len()).unwrap();
+                let iat = self.now();
+                let token = self.key.sign_at(target.host(), iat, &[nonce; 16])?;
+                let token = BearerToken::new(token.as_str())?;
+                signed.push((token.clone(), iat, nonce));
+                Ok(token)
+            })
+        }
+
+        fn connector_key(&self) -> Option<&ConnectorKey> {
+            Some(&self.key)
+        }
+    }
+
+    type Dials = Arc<Mutex<Vec<(Transport, BearerToken)>>>;
+
+    /// A tunnel whose dials go to fake sessions after `check` passes the
+    /// token. The first HTTP/3 dial finds UDP blocked, so the tunnel comes
+    /// up on HTTP/2 and moves back to HTTP/3 after `h3_retry`. It records
+    /// every dial, and returns the provider's ends, which keep the sessions
+    /// open.
+    fn moving_tunnel(
+        h3_retry: Duration,
+        check: impl Fn(&BearerToken) -> Result<(), Error> + Send + Sync + 'static,
+    ) -> (Tunnel, Dials, Vec<Remote>) {
+        let config = Config::new("masque.example.net", "ns/vpc").with_h3_retry(Some(h3_retry));
+        let mut tunnel = Tunnel::new(config).unwrap();
+        let (h2, h2_remote) = session(Transport::H2, false);
+        let (h3, h3_remote) = session(Transport::H3, false);
+        let h2 = Mutex::new(Some(h2));
+        let h3 = Mutex::new(Some(h3));
+        let dials = Dials::default();
+        let seen = dials.clone();
+        tunnel.dialer = Some(Box::new(move |t, token| {
+            let mut seen = seen.lock().unwrap();
+            let first_h3 = t == Transport::H3 && !seen.iter().any(|(t, _)| *t == Transport::H3);
+            seen.push((t, token.clone()));
+            let result = if first_h3 {
+                Err(DialError::new(Error::transient("UDP blocked")))
+            } else if let Err(e) = check(&token) {
+                Err(DialError::new(e))
+            } else {
+                let next = if t == Transport::H3 { &h3 } else { &h2 };
+                Ok(next.lock().unwrap().take().expect("one dial per transport"))
+            };
+            Box::pin(async move { result })
+        }));
+        (tunnel, dials, vec![h2_remote, h3_remote])
+    }
+
+    // Issue 59: a Connector-key token lives at most 300 seconds, so a move
+    // back to HTTP/3 more than 5 minutes into the attempt signs a new one,
+    // and the provider, which refuses an expired token, admits it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_move_back_signs_a_fresh_connector_key_token() {
+        const MOVE_AFTER: Duration = Duration::from_secs(310);
+        let key = Arc::new(PausedKey::new());
+        let checker = key.clone();
+        let (tunnel, dials, _remotes) = moving_tunnel(MOVE_AFTER, move |token| {
+            let Some((iat, _)) = checker.claims(token) else {
+                return Err(Error::credential_refused(401, "unknown token"));
+            };
+            if checker.now() >= iat + TOKEN_LIFETIME.as_secs() {
+                return Err(Error::credential_refused(401, "expired token"));
+            }
+            Ok(())
+        });
+        let source: Arc<dyn CredentialSource> = key.clone();
+        let target = Target::new("masque.example.net", "ns/vpc");
+        let first = source.credential_for(&target).await.unwrap();
+        let credential = Credential::new(first, &source, &target);
+        let (reporter, client) = Reporter::detached();
+        let (dev, _tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let attempt = tunnel.attempt(&credential, link, reporter);
+        during(attempt, async {
+            until(&client, "fallback", |c| c.state() == State::Fallback).await;
+            until(&client, "the move back to HTTP/3", |c| {
+                c.state() == State::Up
+            })
+            .await;
+        })
+        .await;
+
+        let dials = dials.lock().unwrap().clone();
+        let transports: Vec<Transport> = dials.iter().map(|(t, _)| *t).collect();
+        assert_eq!(transports, [Transport::H3, Transport::H2, Transport::H3]);
+        let claims: Vec<(u64, u8)> = dials.iter().map(|(_, t)| key.claims(t).unwrap()).collect();
+        let (iat, nonce) = claims[2];
+        assert!(
+            claims[..2].iter().all(|(_, n)| *n != nonce),
+            "the move reused a nonce: {claims:?}"
+        );
+        assert!(
+            iat >= claims[1].0 + MOVE_AFTER.as_secs(),
+            "the move's token was issued before the move: {claims:?}"
+        );
+    }
+
+    // Other sources are asked once per attempt: a move dials with the
+    // attempt's token.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_back_reuses_the_token_of_other_sources() {
+        let (tunnel, dials, _remotes) = moving_tunnel(DEFAULT_H3_RETRY, |_| Ok(()));
+        let source: Arc<dyn CredentialSource> = Arc::new(Static::new("tok").unwrap());
+        let target = Target::new("masque.example.net", "ns/vpc");
+        let first = source.credential_for(&target).await.unwrap();
+        let credential = Credential::new(first, &source, &target);
+        let (reporter, client) = Reporter::detached();
+        let (dev, _tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let attempt = tunnel.attempt(&credential, link, reporter);
+        during(attempt, async {
+            until(&client, "fallback", |c| c.state() == State::Fallback).await;
+            until(&client, "the move back to HTTP/3", |c| {
+                c.state() == State::Up
+            })
+            .await;
+        })
+        .await;
+
+        let dials = dials.lock().unwrap().clone();
+        assert_eq!(dials.len(), 3);
+        let tok = BearerToken::new("tok").unwrap();
+        assert!(dials.iter().all(|(_, t)| *t == tok));
+    }
+
     // A send waiting on HTTP/2 flow control must not stop the loop from
     // following the provider or noticing that the session ended.
     #[tokio::test(start_paused = true)]
@@ -1107,6 +1390,106 @@ mod tests {
         assert_eq!(ptb.len(), 1280);
         assert_eq!(ptb[40], 2);
         assert_eq!(client.stats().dropped, 1);
+    }
+
+    #[test]
+    fn off_route_logs_info_first_then_rate_limited_debug() {
+        let mut log = OffRouteLog::default();
+        let a: Ipv6Addr = "2001:db8:fe::1".parse().unwrap();
+        let b: Ipv6Addr = "2001:db8:fe::2".parse().unwrap();
+        let t = Instant::now();
+        assert_eq!(log.record(a, t), OffRouteLine::Info);
+        assert_eq!(log.record(b, t), OffRouteLine::Info);
+        assert_eq!(log.record(a, t), OffRouteLine::Debug { suppressed: 0 });
+        assert_eq!(log.record(a, t), OffRouteLine::Quiet);
+        assert_eq!(log.record(b, t), OffRouteLine::Quiet);
+        let later = t + OFF_ROUTE_DEBUG_EVERY - Duration::from_millis(1);
+        assert_eq!(log.record(a, later), OffRouteLine::Quiet);
+        let after = t + OFF_ROUTE_DEBUG_EVERY;
+        assert_eq!(log.record(b, after), OffRouteLine::Debug { suppressed: 3 });
+        assert_eq!(log.record(a, after), OffRouteLine::Quiet);
+    }
+
+    #[test]
+    fn off_route_remembers_a_bounded_set() {
+        let mut log = OffRouteLog::default();
+        let t = Instant::now();
+        let addr = |i: usize| Ipv6Addr::from((0x2001_0db8_00fe_u128 << 80) | i as u128);
+        for i in 0..OFF_ROUTE_SEEN * 4 {
+            assert_eq!(log.record(addr(i), t), OffRouteLine::Info);
+        }
+        assert_eq!(log.seen.len(), OFF_ROUTE_SEEN);
+        // The oldest were forgotten; the most recent are still known.
+        assert_eq!(log.record(addr(0), t), OffRouteLine::Info);
+        assert_ne!(
+            log.record(addr(OFF_ROUTE_SEEN * 4 - 1), t),
+            OffRouteLine::Info
+        );
+        assert_eq!(log.seen.len(), OFF_ROUTE_SEEN);
+    }
+
+    /// Collects what a `tracing` subscriber writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Packets to an address outside the routes: the first drop names the
+    // address at info, later ones log at debug at most once per interval,
+    // and every one is counted.
+    #[tokio::test(start_paused = true)]
+    async fn off_route_drops_log_the_destination_once_and_count_every_packet() {
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let tunnel = tunnel();
+        let (reporter, client) = Reporter::detached();
+        let (dev, tx, _rx) = Device::packets(4);
+        let link = Arc::new(DeviceLink::new(dev));
+        let (h3, mut remote) = session(Transport::H3, false);
+        let forward = tunnel.forward(h3, false, false, &no_dial, link, reporter);
+        const OFF_ROUTE: &str = "2001:db8:9::1";
+        const SENT: u64 = 20;
+        during(forward, async {
+            for _ in 0..SENT {
+                tx.send(Bytes::from(ipv6(LOCAL, OFF_ROUTE, 100, 64)))
+                    .await
+                    .unwrap();
+            }
+            until(&client, "every drop counted", |c| c.stats().dropped == SENT).await;
+        })
+        .await;
+        assert!(remote.sent.try_recv().is_err());
+        assert_eq!(client.stats().packets_out, 0);
+
+        let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("outside the assigned routes"))
+            .collect();
+        let info: Vec<&&str> = lines.iter().filter(|l| l.contains(" INFO ")).collect();
+        let debug: Vec<&&str> = lines.iter().filter(|l| l.contains("DEBUG")).collect();
+        assert_eq!(info.len(), 1, "{out}");
+        assert!(info[0].contains(OFF_ROUTE), "{out}");
+        // Every packet arrived within one interval: one debug line, the
+        // rest suppressed.
+        assert_eq!(debug.len(), 1, "{out}");
+        assert!(debug[0].contains(OFF_ROUTE), "{out}");
     }
 
     /// A device that refuses its first write the way a TUN interface

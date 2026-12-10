@@ -152,6 +152,7 @@ dependencies = [
  "http",
  "ipnet",
  "quinn",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",

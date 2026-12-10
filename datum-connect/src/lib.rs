@@ -57,7 +57,7 @@ pub use network::{INNER_MTU, Network, Path, Stats, Transport};
 
 /// The version of the Datum Connect SDK contract this SDK meets. It is sent
 /// to the provider on every connection.
-pub const CONTRACT_VERSION: &str = "0.2";
+pub const CONTRACT_VERSION: &str = "0.3";
 
 /// The SDK's build version.
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");

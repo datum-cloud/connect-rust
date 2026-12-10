@@ -53,7 +53,7 @@ pub(crate) fn new_client_id() -> Result<String, Error> {
 }
 
 /// Unpadded base64url (RFC 4648, section 5).
-fn base64url(bytes: &[u8]) -> String {
+pub(crate) fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -107,18 +107,24 @@ pub(crate) fn refusal(status: StatusCode, headers: &HeaderMap, transport: Transp
         try_other_transport: try_other,
     };
     match code {
-        401 => refused(
-            ErrorKind::CredentialRefused,
-            format!("masque: provider refused the credential over {transport}: 401, expired"),
-            false,
-        ),
-        403 => refused(
-            ErrorKind::CredentialRefused,
-            format!(
-                "masque: provider refused the credential over {transport}: 403, rotated, disabled or retired, or the VPC doesn't match"
+        401 => Refusal {
+            error: Error::credential_refused(
+                401,
+                format!(
+                    "masque: provider refused the credential over {transport}: 401, not accepted: unknown, malformed, expired, or a key not known yet"
+                ),
             ),
-            false,
-        ),
+            try_other_transport: false,
+        },
+        403 => Refusal {
+            error: Error::credential_refused(
+                403,
+                format!(
+                    "masque: provider refused the credential over {transport}: 403, rotated, disabled or retired, or the VPC doesn't match"
+                ),
+            ),
+            try_other_transport: false,
+        },
         400 if headers.contains_key(CONTRACT_VERSIONS_HEADER) => {
             let supported = supported_versions(headers);
             refused(
@@ -183,6 +189,7 @@ mod tests {
             for code in [401, 403] {
                 let r = status(code, None, t);
                 assert_eq!(r.error.kind(), &ErrorKind::CredentialRefused);
+                assert_eq!(r.error.http_status(), Some(code));
                 assert!(!r.try_other_transport);
             }
             let r = status(400, Some("0.2, 1.0"), t);

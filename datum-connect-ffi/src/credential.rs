@@ -6,13 +6,18 @@
 
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
+use std::time::Duration;
 
-use sdk::credential::{BearerToken, Callback, CredentialSource, Env, File, GrantSource, Static};
+use sdk::credential::{
+    BearerToken, Callback, ConnectorKey, CredentialSource, Env, File, GrantSource, Static,
+};
 use sdk::{Error, ErrorKind};
 use tokio::sync::oneshot;
 
 use crate::base::datum_connect_status::{self, *};
-use crate::util::{Fail, R, UserData, block_on, copy_out, free, guard, out_handle, str_in};
+use crate::util::{
+    Fail, R, UserData, block_on, bytes_in, copy_out, free, guard, out_handle, str_in,
+};
 
 /// Where a client gets its credential. `datum_connect_client_new` keeps its
 /// own reference; free it with `datum_connect_credential_source_free`
@@ -107,6 +112,49 @@ pub unsafe extern "C" fn datum_connect_credential_grant_env(
         let n = unsafe { str_in(name, len, "name") }?;
         // SAFETY: out-parameter contract.
         unsafe { new_source(out_source, GrantSource::env(n)) }
+    })
+}
+
+/// The default of `propagation_ms` for
+/// `datum_connect_credential_connector_key`: 30 seconds.
+pub const DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS: u64 = 30_000;
+
+/// A Connector key: signs a new token with an Ed25519 key for every
+/// attempt. `seed` is the key's 32-byte Ed25519 private key seed (RFC 8032),
+/// `key_id` the lowercase hex of its public key, and `vpc` the VPC it is
+/// authorized for, as `namespace/name`. `propagation_ms` is how long a 401
+/// is retried before the key counts as revoked; pass
+/// `DATUM_CONNECT_KEY_PROPAGATION_DEFAULT_MS` for the default.
+///
+/// A seed that is not 32 bytes, or a key ID that is not the seed's public
+/// key, is `DATUM_CONNECT_ERR_INVALID_CONFIG`. `datum_connect_client_new`
+/// also fails with `DATUM_CONNECT_ERR_INVALID_CONFIG` when `vpc` is not the
+/// configuration's VPC, the authority's host is an IP address, or
+/// `propagation_ms` is 0. The library copies the seed; the caller should
+/// wipe its own copy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn datum_connect_credential_connector_key(
+    seed: *const u8,
+    seed_len: usize,
+    key_id: *const c_char,
+    key_id_len: usize,
+    vpc: *const c_char,
+    vpc_len: usize,
+    propagation_ms: u64,
+    out_source: *mut *mut datum_connect_credential_source,
+) -> datum_connect_status {
+    guard(|| {
+        // SAFETY: buffer contract.
+        let seed = unsafe { bytes_in(seed, seed_len, "seed") }?;
+        // SAFETY: string contract.
+        let key_id = unsafe { str_in(key_id, key_id_len, "key_id") }?;
+        // SAFETY: string contract.
+        let vpc = unsafe { str_in(vpc, vpc_len, "vpc") }?;
+        let s = ConnectorKey::new(seed, key_id, vpc)
+            .map_err(|e| Fail::new(DATUM_CONNECT_ERR_INVALID_CONFIG, e.to_string()))?
+            .with_propagation(Duration::from_millis(propagation_ms));
+        // SAFETY: out-parameter contract.
+        unsafe { new_source(out_source, s) }
     })
 }
 

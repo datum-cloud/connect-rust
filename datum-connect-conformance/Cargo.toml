@@ -22,6 +22,8 @@ http.workspace = true
 ipnet.workspace = true
 quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# Verifies Connector-key tokens.
+ring = "0.17"
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
