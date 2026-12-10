@@ -797,31 +797,43 @@ fn wide_ranges(n: u16) -> Vec<(Ipv6Addr, Ipv6Addr)> {
         .collect()
 }
 
-// A provider can't make a client build an unbounded routing table: one
-// ROUTE_ADVERTISEMENT holds at most 256 ranges and expands to at most 1024
-// routes, and one past either limit is malformed and ends the session.
+// The contract limits a capsule to 64 KiB and no more: a
+// ROUTE_ADVERTISEMENT holds as many ranges as fit. A provider still can't
+// make a client build an unbounded routing table: ranges that expand to
+// more than 4096 routes are malformed and end the session, and so is a
+// capsule over 64 KiB.
 #[tokio::test]
-async fn masque_19_route_advertisement_past_the_limits_ends_session() {
+async fn masque_19_route_advertisement_limits() {
     let mut h = Harness::new(HttpMode::H2).await;
     h.wait(State::Up).await;
-    // At the limits, on the same session. The IPv4 range `ranges_capsule`
-    // adds counts as a range too.
-    h.provider
-        .send_raw_capsule(addr_ranges_capsule(&single_address_ranges(255)));
+    // At the limits, on the same session. `addr_ranges_capsule` adds a
+    // 10-byte IPv4 range, so 1926 IPv6 ranges of 34 bytes fill the
+    // capsule: 65494 bytes. 1928 make 65562, over the 65536 limit.
+    let full = single_address_ranges(1926);
+    h.provider.send_raw_capsule(addr_ranges_capsule(&full));
     let e = h.wait(State::Up).await;
-    assert_eq!(e.network.unwrap().routes.len(), 255);
+    assert_eq!(e.network.unwrap().routes.len(), 1926);
+    // 146 single addresses and 25 ranges of 158 routes: 4096 routes.
+    let routes = |singles| {
+        let mut r = single_address_ranges(singles);
+        r.extend(wide_ranges(25));
+        r
+    };
     h.provider
-        .send_raw_capsule(addr_ranges_capsule(&wide_ranges(6)));
+        .send_raw_capsule(addr_ranges_capsule(&routes(146)));
     let e = h.wait(State::Up).await;
-    assert_eq!(e.network.unwrap().routes.len(), 6 * 158);
+    assert_eq!(e.network.unwrap().routes.len(), 4096);
     assert_eq!(h.provider.admitted().len(), 1);
     // Past them.
     let cases = [
-        ("257 ranges", single_address_ranges(256)),
-        ("1106 routes", wide_ranges(7)),
+        ("4097 routes", addr_ranges_capsule(&routes(147))),
+        (
+            "a capsule over 64 KiB",
+            addr_ranges_capsule(&single_address_ranges(1928)),
+        ),
     ];
-    for (i, (what, ranges)) in cases.iter().enumerate() {
-        h.provider.send_raw_capsule(addr_ranges_capsule(ranges));
+    for (i, (what, capsule)) in cases.into_iter().enumerate() {
+        h.provider.send_raw_capsule(capsule);
         let d = h.wait(State::Down).await;
         let err = d.error.unwrap().to_string();
         assert!(err.contains("malformed"), "{what}: {err}");

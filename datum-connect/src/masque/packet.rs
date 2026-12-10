@@ -8,6 +8,7 @@
 use std::net::Ipv6Addr;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use ipnet::Ipv6Net;
 
 use crate::network::{INNER_MTU, Network};
 
@@ -29,6 +30,17 @@ pub(crate) enum Verdict {
     TooBig(Bytes),
 }
 
+/// Whether `dst` is inside one of `routes`, which are sorted by address
+/// and don't overlap, as [`super::assign::build`] makes them. A binary
+/// search keeps the per-packet check at about 12 steps for
+/// [`super::assign::MAX_ROUTES`] routes.
+fn in_routes(routes: &[Ipv6Net], dst: Ipv6Addr) -> bool {
+    // The last route that starts at or before dst is the only one that can
+    // contain it.
+    let i = routes.partition_point(|r| r.network() <= dst);
+    i > 0 && routes[i - 1].contains(&dst)
+}
+
 /// Applies the contract's packet rules to `pkt`, in order: IPv6 only, a
 /// source inside the prefix, a destination inside a route, a hop limit that
 /// stays above zero, and a size the path can carry (`max` bytes).
@@ -41,7 +53,7 @@ pub(crate) fn outbound(pkt: &[u8], net: &Network, max: usize) -> Verdict {
     if !net.prefix.contains(&src) {
         return Verdict::Drop("source outside the assigned prefix");
     }
-    if !net.routes.iter().any(|r| r.contains(&dst)) {
+    if !in_routes(&net.routes, dst) {
         return Verdict::OffRoute(dst);
     }
     if pkt[7] <= 1 {
@@ -159,6 +171,49 @@ pub(crate) mod tests {
         );
         assert!(matches!(outbound(&[0x45; 60], &n, 1500), Verdict::Drop(_)));
         assert!(matches!(outbound(&[0x60; 10], &n, 1500), Verdict::Drop(_)));
+    }
+
+    // The binary search answers as a scan of every route does, at and
+    // around the edges of each route, with routes as the provider's
+    // ranges build them.
+    #[test]
+    fn route_lookup_matches_a_scan() {
+        use crate::masque::assign;
+        use crate::masque::capsule::AddressRange;
+        use std::net::IpAddr;
+
+        let v6 = |x: u128| IpAddr::V6(Ipv6Addr::from(x));
+        let base = 0x2001_0db8u128 << 96;
+        // Unaligned, disjoint ranges with gaps, so the routes mix lengths.
+        let ranges: Vec<AddressRange> = (0..64u128)
+            .map(|i| AddressRange {
+                start: v6(base + (i << 40) + i + 1),
+                end: v6(base + (i << 40) + (1 << 32) + 3 * i),
+                protocol: 0,
+            })
+            .collect();
+        assert_eq!(assign::validate(&ranges), Ok(()));
+        let routes = assign::build("2001:db8:1::/96".parse().unwrap(), &ranges).routes;
+        assert!(routes.len() > 1000, "{} routes", routes.len());
+        let scan = |a: Ipv6Addr| routes.iter().any(|r| r.contains(&a));
+        for r in &routes {
+            let (lo, hi) = (u128::from(r.network()), u128::from(r.broadcast()));
+            for a in [
+                lo.wrapping_sub(1),
+                lo,
+                lo + 1,
+                hi - 1,
+                hi,
+                hi.wrapping_add(1),
+            ] {
+                let a = Ipv6Addr::from(a);
+                assert_eq!(in_routes(&routes, a), scan(a), "{a}");
+            }
+        }
+        assert!(!in_routes(&[], Ipv6Addr::UNSPECIFIED));
+        let all: Vec<Ipv6Net> = vec!["::/0".parse().unwrap()];
+        assert!(in_routes(&all, Ipv6Addr::UNSPECIFIED));
+        assert!(in_routes(&all, Ipv6Addr::from(u128::MAX)));
     }
 
     // MASQUE-15 at unit level.
