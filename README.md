@@ -3,7 +3,6 @@
 [![CI](https://github.com/datum-cloud/connect-rust/actions/workflows/ci.yaml/badge.svg)](https://github.com/datum-cloud/connect-rust/actions/workflows/ci.yaml)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust&logoColor=white)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![Status](https://img.shields.io/badge/status-pre--release-orange)
 
 A Rust implementation of the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/main/enhancements/networking/connectors/sdks/contract.md), version 0.3, and a C library built from it that other languages can load.
 
@@ -65,7 +64,7 @@ client.run(device).await
 
 ## Using it from C, Python or Node.js
 
-Each release attaches prebuilt shared and static libraries for Linux, macOS and Windows, so using the C library needs no Rust toolchain. For Debian, Ubuntu and Fedora on x86_64 and arm64, it also attaches `.deb` and `.rpm` packages: a runtime package (`libdatum-connect2` or `libdatum_connect2`) and a development package with the header, the static library and a pkg-config file (`libdatum-connect-dev` or `libdatum_connect-devel`). They need glibc 2.35 or later and are tested on Debian 12, Ubuntu 22.04 and the current Fedora. [`datum-connect-ffi`](datum-connect-ffi) has a C example, the supported platforms, the packages' contents and how to verify an archive or a package. [`datum-connect-ffi/tests`](datum-connect-ffi/tests) shows the library driven from C, Python (`ctypes`) and Node.js (`koffi`).
+Each release attaches prebuilt shared and static libraries for Linux, macOS and Windows, so using the C library needs no Rust toolchain. For Debian, Ubuntu and Fedora on x86_64 and arm64, it also attaches `.deb` and `.rpm` packages: a runtime package (`libdatum-connect1` or `libdatum_connect1`) and a development package with the header, the static library and a pkg-config file (`libdatum-connect-dev` or `libdatum_connect-devel`). They need glibc 2.35 or later and are tested on Debian 12, Ubuntu 22.04 and the current Fedora. [`datum-connect-ffi`](datum-connect-ffi) has a C example, the supported platforms, the packages' contents and how to verify an archive or a package. [`datum-connect-ffi/tests`](datum-connect-ffi/tests) shows the library driven from C, Python (`ctypes`) and Node.js (`koffi`).
 
 ## Development
 

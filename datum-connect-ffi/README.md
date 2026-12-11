@@ -13,7 +13,7 @@ Each release attaches an archive per platform with the shared and static librari
 | macOS           | arm64, x86_64                 |                                                                                                |
 | Windows         | x86_64, arm64                 |                                                                                                |
 
-The Linux archives hold the shared library under its SONAME, `lib/libdatum_connect.so.2`, with `lib/libdatum_connect.so` as a link to it.
+The Linux archives hold the shared library under its SONAME, `lib/libdatum_connect.so.1`, with `lib/libdatum_connect.so` as a link to it.
 
 To link the static library (`lib/libdatum_connect.a`, or `lib/datum_connect.lib` on Windows), also link the system libraries in `lib/datum_connect-static-libs.txt`. The file holds one line of linker arguments for the archive's target, as rustc reports them: `-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc` for x86_64 glibc Linux, for example, and `.lib` names and linker options such as `/defaultlib:msvcrt` on Windows. It is the string a pkg-config `Libs.private` field would carry. On Linux and macOS:
 
@@ -31,21 +31,21 @@ Each release also attaches `.deb` and `.rpm` packages of the glibc Linux library
 
 | Package     | Debian and Ubuntu      | Fedora                   | Installs                                                                                                     |
 | ----------- | ---------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| Runtime     | `libdatum-connect2`    | `libdatum_connect2`      | `libdatum_connect.so.2` only                                                                                 |
+| Runtime     | `libdatum-connect1`    | `libdatum_connect1`      | `libdatum_connect.so.1` only                                                                                 |
 | Development | `libdatum-connect-dev` | `libdatum_connect-devel` | The `libdatum_connect.so` link, `libdatum_connect.a`, `datum_connect.h` and the `datum_connect.pc` pkg-config file |
 
 The runtime package's name carries the ABI version, so a later ABI can be installed next to this one. The development package depends on the runtime package of the same version. The library goes in `/usr/lib/<multiarch triplet>` on Debian and Ubuntu and in `/usr/lib64` on Fedora, with `LICENSE` and `NOTICE` under `/usr/share/doc/<package>`.
 
 ```sh
-sudo apt install ./libdatum-connect2_<version>-1_amd64.deb ./libdatum-connect-dev_<version>-1_amd64.deb
-sudo dnf install ./libdatum_connect2-<version>-1.x86_64.rpm ./libdatum_connect-devel-<version>-1.x86_64.rpm
+sudo apt install ./libdatum-connect1_<version>-1_amd64.deb ./libdatum-connect-dev_<version>-1_amd64.deb
+sudo dnf install ./libdatum_connect1-<version>-1.x86_64.rpm ./libdatum_connect-devel-<version>-1.x86_64.rpm
 
 cc app.c $(pkg-config --cflags --libs datum_connect)
 ```
 
 To link the static library instead, link `libdatum_connect.a` from the directory `pkg-config --variable=libdir datum_connect` prints, followed by the system libraries in the `.pc` file's `Libs.private`. [`tests/archive`](tests/archive) does both through CMake when `SDK_ROOT` is not set.
 
-The Debian runtime package has a `shlibs` file (`libdatum_connect 2 libdatum-connect2 (>= <version>)`), so when you build a Debian package of a program linked against the shared library, `dpkg-shlibdeps` (`${shlibs:Depends}`) adds the dependency on `libdatum-connect2` for you. It has no `symbols` file.
+The Debian runtime package has a `shlibs` file (`libdatum_connect 1 libdatum-connect1 (>= <version>)`), so when you build a Debian package of a program linked against the shared library, `dpkg-shlibdeps` (`${shlibs:Depends}`) adds the dependency on `libdatum-connect1` for you. It has no `symbols` file.
 
 The packages are not signed; check them against the checksums and attestations below.
 
