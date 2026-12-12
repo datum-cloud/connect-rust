@@ -43,7 +43,7 @@ jobs:
       - name: Read the pinned tool versions
         id: tools
         run: echo "list=$(task tools:list SET=ci)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: ${{ steps.tools.outputs.list }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -143,7 +143,7 @@ jobs:
         if: matrix.name == 'Android'
         id: tools
         run: echo "list=$(task tools:list SET=mobile)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: matrix.name == 'Android'
         with:
           tool: ${{ steps.tools.outputs.list }}
@@ -211,7 +211,7 @@ jobs:
       - name: Read the pinned tool versions
         id: tools
         run: echo "list=$(task tools:list SET=fuzz)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: ${{ steps.tools.outputs.list }}
       # The task installs the nightly toolchain Taskfile.yaml pins.
