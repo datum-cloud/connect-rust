@@ -51,7 +51,7 @@ env:
   # package job checks the download against the release's signed
   # checksums.txt, so a version update needs nothing else.
   # renovate: datasource=github-releases depName=goreleaser/nfpm
-  NFPM_VERSION: '2.49.1'
+  NFPM_VERSION: '2.49.2'
 
 jobs:
   verify:
@@ -100,7 +100,7 @@ jobs:
       - name: Read the pinned tool versions
         id: tools
         run: echo "list=$(task tools:list SET=notice)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: ${{ steps.tools.outputs.list }}
       - name: Verify NOTICE
