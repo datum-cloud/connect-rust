@@ -163,6 +163,43 @@ fn about(got: Duration, want: f64) -> bool {
     got >= want && got < want + Duration::from_millis(400)
 }
 
+/// A retry wait starts when the previous refusal reaches the client. Local
+/// request and scheduling delays apply once to that wait, rather than again
+/// to every later wait. A refusal deadline is absolute, so its last arrival
+/// stays measured from the first request.
+fn assert_attempts(at: &[Duration], tries: &[f64], last_at_deadline: bool) {
+    assert_eq!(at.len(), tries.len(), "{at:?}");
+    assert!(about(at[0], tries[0]), "{at:?}");
+    let timed = at.len() - usize::from(last_at_deadline);
+    for i in 1..timed {
+        let pause = tries[i] - tries[i - 1];
+        assert!(about(at[i] - at[i - 1], pause), "{at:?}");
+    }
+    if last_at_deadline {
+        let last = at.len() - 1;
+        assert!(about(at[last], tries[last]), "{at:?}");
+    }
+}
+
+#[test]
+fn arrival_checks_do_not_accumulate_local_overhead() {
+    // Arrivals from the Windows CI failure on 2026-12-19. Each retry wait
+    // includes less than 100 ms of local overhead, but the sixth arrival is
+    // 15 ms beyond the old cumulative 400 ms tolerance.
+    let at = [
+        0.0, 1.0798228, 3.1687123, 7.2448489, 15.3321232, 23.4156454, 30.0891113,
+    ]
+    .map(Duration::from_secs_f64);
+    assert_attempts(&at, &[0.0, 1.0, 3.0, 7.0, 15.0, 23.0, 30.0], true);
+}
+
+#[test]
+#[should_panic]
+fn arrival_checks_reject_a_late_retry_wait() {
+    let at = [0.0, 1.0, 3.5, 7.0].map(Duration::from_secs_f64);
+    assert_attempts(&at, &[0.0, 1.0, 3.0, 7.0], false);
+}
+
 #[tokio::test]
 async fn cred_09_refused_with_401_retries_then_comes_up() {
     let p = key_provider().await;
@@ -178,9 +215,7 @@ async fn cred_09_refused_with_401_retries_then_comes_up() {
     let statuses: Vec<u16> = h.provider.requests().iter().map(|r| r.status).collect();
     assert_eq!(statuses, [401, 401, 401, 200]);
     let at = arrivals(&h);
-    for (got, want) in at.iter().zip([0.0, 1.0, 3.0, 7.0]) {
-        assert!(about(*got, want), "{at:?}");
-    }
+    assert_attempts(&at, &[0.0, 1.0, 3.0, 7.0], false);
     h.stop().await;
 }
 
@@ -197,10 +232,7 @@ async fn refused_until_the_deadline(propagation: Option<Duration>, tries: &[f64]
     assert_eq!(r.unwrap_err().kind(), &ErrorKind::Revoked);
     assert_eq!(h.client.state(), State::Revoked);
     let at = arrivals(&h);
-    assert_eq!(at.len(), tries.len(), "{at:?}");
-    for (got, want) in at.iter().zip(tries) {
-        assert!(about(*got, *want), "{at:?}");
-    }
+    assert_attempts(&at, tries, true);
     assert!(h.provider.requests().iter().all(|r| r.status == 401));
 }
 
