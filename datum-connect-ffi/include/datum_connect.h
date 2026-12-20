@@ -61,8 +61,8 @@
 
 // The ABI version of this header. Adding functions keeps it; changing or
 // removing one increments it. On Linux it is also the number in the shared
-// library's name, `libdatum_connect.so.2`.
-#define DATUM_CONNECT_ABI_VERSION 2
+// library's name, `libdatum_connect.so.1`.
+#define DATUM_CONNECT_ABI_VERSION 1
 
 // The default of `propagation_ms` for
 // `datum_connect_credential_connector_key`: 30 seconds.

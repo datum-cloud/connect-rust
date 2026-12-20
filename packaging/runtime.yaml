@@ -2,8 +2,8 @@
 # SONAME, and nothing a program needs only to build. packaging/build.sh
 # sets the variables, once per format.
 #
-# The package name carries the ABI version (libdatum-connect2 on Debian,
-# libdatum_connect2 on RPM), so packages of two ABI versions can be
+# The package name carries the ABI version (libdatum-connect1 on Debian,
+# libdatum_connect1 on RPM), so packages of two ABI versions can be
 # installed side by side.
 name: ${PKG_NAME}
 arch: ${PKG_ARCH}
