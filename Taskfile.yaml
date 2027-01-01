@@ -26,7 +26,7 @@ vars:
   # The stable toolchain is pinned in rust-toolchain.toml and the minimum
   # Rust version in Cargo.toml (`rust-version`). The fuzzer needs a nightly.
   # renovate: datasource=rust-version depName=rust-nightly packageName=rust
-  RUST_NIGHTLY_VERSION: 'nightly-2026-12-01'
+  RUST_NIGHTLY_VERSION: 'nightly-2026-12-30'
 
   # Tools the tasks call. `task tools` installs these versions, and CI
   # installs the same ones from `task tools:list`.
